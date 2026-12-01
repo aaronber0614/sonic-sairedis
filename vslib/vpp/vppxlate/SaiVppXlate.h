@@ -801,6 +801,29 @@ typedef enum {
     extern int vpp_sonic_ext_trim_counters_get(vpp_sonic_ext_trim_counters_t *out);
 
     /*
+     * SONiC-VPP L2 output protection (SAI bridge-port protection, software
+     * mode). While active, IP frames the bridge would send out of sw_if_index
+     * (a sup interface such as a bond) go instead over one member tunnel per
+     * flow, untagged, with inner SMAC src_mac and inner DMAC the member's
+     * dst_mac. set replaces the whole entry; del removes it (absent is fine).
+     * Both return -ENOTSUP when VPP lacks the API or the sonic-ext
+     * l2-protection feature is disabled.
+     */
+#define VPP_L2_PROTECTION_MAX_MEMBERS 255
+    typedef struct vpp_l2_protection_member_ {
+        uint32_t tunnel_sw_if_index;
+        uint8_t dst_mac[6];
+    } vpp_l2_protection_member_t;
+
+    /* true when VPP's sonic_ext plugin has the L2 protection API */
+    extern bool vpp_sonic_ext_l2_protection_supported(void);
+    extern int vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
+                                               const uint8_t src_mac[6],
+                                               const vpp_l2_protection_member_t *members,
+                                               uint32_t n_members);
+    extern int vpp_sonic_ext_l2_protection_del(uint32_t sw_if_index);
+
+    /*
      * NAT44 endpoint-dependent (nat_plugin.so). Addresses are in network
      * order, ports in host order. A mapping with addr_only set translates the
      * address for every protocol and port.

@@ -1015,7 +1015,8 @@ TunnelManager::release_shared_vxlan_encap(
     const bool last_decap = owns_decap && shared.decap_owners.size() == 1;
     const bool last_encap = owner_it != shared.encap_owners.end() && shared.encap_owners.size() == 1;
 
-    if (last_encap) {
+    // A protection next hop keeps the tunnel, with the neighbor as it is
+    if (last_encap && shared.protection_owners.empty()) {
         // VPP deletes the decap bridge domain only once the tunnel has left it,
         // so the decap goes first, and comes back if the tunnel delete fails,
         // leaving the next hop as it was for the retry
@@ -1038,6 +1039,7 @@ TunnelManager::release_shared_vxlan_encap(
     bool updated_mac = false;
     std::array<uint8_t, 6> prev_mac{};
     if (owner_it != shared.encap_owners.end() &&
+        shared.encap_owners.size() > 1 &&
         shared.encap_owners.back().first == nexthop_oid) {
         prev_mac = shared.encap_owners.back().second;
         const auto& next_mac = shared.encap_owners[shared.encap_owners.size() - 2].second;
@@ -1093,6 +1095,265 @@ TunnelManager::remove_vxlan_encap_entries(
     entries.swap(remaining);
     return result;
 }
+
+sai_status_t
+TunnelManager::get_vxlan_inner_src_mac(
+    _In_ sai_object_id_t vr_oid,
+    _Out_ std::array<uint8_t, 6>& mac)
+{
+    SWSS_LOG_ENTER();
+
+    if (vr_oid != SAI_NULL_OBJECT_ID && get_vr_router_mac(vr_oid, mac)) {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    sai_attribute_t attr{};
+    attr.id = SAI_SWITCH_ATTR_SRC_MAC_ADDRESS;
+    sai_status_t status = m_switch_db->get(SAI_OBJECT_TYPE_SWITCH,
+                                           m_switch_db->m_switch_id, 1, &attr);
+    if (status != SAI_STATUS_SUCCESS) {
+        SWSS_LOG_ERROR("Failed to read switch source MAC for VXLAN encapsulation: %d",
+                       status);
+        return status;
+    }
+    memcpy(mac.data(), attr.value.mac, mac.size());
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t
+TunnelManager::acquire_protection_vxlan_tunnel(
+    _In_ sai_object_id_t nexthop_oid,
+    _In_ sai_object_id_t vr_oid,
+    _Out_ ProtectionTunnel& out)
+{
+    SWSS_LOG_ENTER();
+
+    const std::string nh_id = sai_serialize_object_id(nexthop_oid);
+    auto nh_obj = m_switch_db->get_sai_object(SAI_OBJECT_TYPE_NEXT_HOP, nh_id);
+    if (!nh_obj) {
+        SWSS_LOG_ERROR("Protection next hop %s not found", nh_id.c_str());
+        return SAI_STATUS_FAILURE;
+    }
+    auto tunnel_obj = nh_obj->get_linked_object(SAI_OBJECT_TYPE_TUNNEL, SAI_NEXT_HOP_ATTR_TUNNEL_ID);
+    if (!tunnel_obj) {
+        SWSS_LOG_ERROR("Protection next hop %s has no tunnel", nh_id.c_str());
+        return SAI_STATUS_FAILURE;
+    }
+
+    sai_attribute_t attr;
+    attr.id = SAI_TUNNEL_ATTR_TYPE;
+    if (tunnel_obj->get_attr(attr) != SAI_STATUS_SUCCESS ||
+        attr.value.s32 != SAI_TUNNEL_TYPE_VXLAN) {
+        SWSS_LOG_ERROR("Protection next hop %s: only a VXLAN tunnel is supported",
+                       nh_id.c_str());
+        return SAI_STATUS_NOT_SUPPORTED;
+    }
+
+    attr.id = SAI_TUNNEL_ATTR_ENCAP_SRC_IP;
+    CHECK_STATUS_W_MSG(tunnel_obj->get_attr(attr), "Missing SAI_TUNNEL_ATTR_ENCAP_SRC_IP in %s",
+                       tunnel_obj->get_id().c_str());
+    const sai_ip_address_t src_ip = attr.value.ipaddr;
+
+    attr.id = SAI_NEXT_HOP_ATTR_IP;
+    CHECK_STATUS_W_MSG(nh_obj->get_attr(attr), "Missing SAI_NEXT_HOP_ATTR_IP in %s", nh_id.c_str());
+    const sai_ip_address_t dst_ip = attr.value.ipaddr;
+
+    uint32_t vni = 0;
+    for (const auto& mapper : get_tunnel_mappers(m_switch_db, tunnel_obj.get(),
+                                                 SAI_TUNNEL_ATTR_ENCAP_MAPPERS)) {
+        attr.id = SAI_TUNNEL_MAP_ATTR_TYPE;
+        if (mapper->get_attr(attr) != SAI_STATUS_SUCCESS ||
+            attr.value.s32 != SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI) {
+            continue;
+        }
+        auto entries = mapper->get_child_objs(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY);
+        if (!entries) {
+            continue;
+        }
+        for (const auto& pair : *entries) {
+            attr.id = SAI_TUNNEL_MAP_ENTRY_ATTR_VIRTUAL_ROUTER_ID_KEY;
+            if (pair.second->get_attr(attr) != SAI_STATUS_SUCCESS || attr.value.oid != vr_oid) {
+                continue;
+            }
+            attr.id = SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_VALUE;
+            if (pair.second->get_attr(attr) == SAI_STATUS_SUCCESS && attr.value.u32 != 0) {
+                vni = attr.value.u32;
+                break;
+            }
+        }
+        if (vni != 0) {
+            break;
+        }
+    }
+
+    // The VNI must also decapsulate into the VRF. Waiting for that entry also
+    // orders this decap_any tunnel after the L3 decap term the entry installs,
+    // which a decap_any tunnel created first would keep from being installed.
+    bool decaps_to_vrf = false;
+    for (const auto& mapper : vni != 0 ? get_tunnel_mappers(m_switch_db, tunnel_obj.get(),
+                                                            SAI_TUNNEL_ATTR_DECAP_MAPPERS)
+                                       : std::vector<std::shared_ptr<SaiDBObject>>{}) {
+        attr.id = SAI_TUNNEL_MAP_ATTR_TYPE;
+        if (mapper->get_attr(attr) != SAI_STATUS_SUCCESS ||
+            attr.value.s32 != SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID) {
+            continue;
+        }
+        auto entries = mapper->get_child_objs(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY);
+        if (!entries) {
+            continue;
+        }
+        for (const auto& pair : *entries) {
+            attr.id = SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_KEY;
+            if (pair.second->get_attr(attr) != SAI_STATUS_SUCCESS || attr.value.u32 != vni) {
+                continue;
+            }
+            attr.id = SAI_TUNNEL_MAP_ENTRY_ATTR_VIRTUAL_ROUTER_ID_VALUE;
+            if (pair.second->get_attr(attr) == SAI_STATUS_SUCCESS && attr.value.oid == vr_oid) {
+                decaps_to_vrf = true;
+                break;
+            }
+        }
+        if (decaps_to_vrf) {
+            break;
+        }
+    }
+    auto vrf = decaps_to_vrf ? m_switch_db->vpp_get_ip_vrf(vr_oid) : nullptr;
+    if (!vrf) {
+        SWSS_LOG_WARN("Protection next hop %s: VRF %s has no L3VNI on tunnel %s, or no VPP table",
+                      nh_id.c_str(), sai_serialize_object_id(vr_oid).c_str(),
+                      tunnel_obj->get_id().c_str());
+        return SAI_STATUS_ITEM_NOT_FOUND;
+    }
+
+    std::array<uint8_t, 6> dst_mac = get_router_mac();
+    attr.id = SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC;
+    if (tunnel_obj->get_attr(attr) == SAI_STATUS_SUCCESS) {
+        std::copy(attr.value.mac, attr.value.mac + dst_mac.size(), dst_mac.begin());
+    }
+
+    L2TunnelKey key = l2_tunnel_key(src_ip, dst_ip, vni);
+    auto shared_it = m_shared_encap_tunnels.find(key);
+
+    if (shared_it == m_shared_encap_tunnels.end()) {
+        vpp_vxlan_tunnel_t req{};
+        req.dst_port = m_vxlan_port;
+        req.src_port = m_vxlan_port;
+        req.instance = ~0u;
+        req.decap_next_index = ~0u;
+        req.vni = vni;
+        // Create the tunnel the way an EVPN route next hop to this peer and
+        // L3VNI through the P2MP VTEP does, so that next hop can share it:
+        // VPP reads decap_any only when it creates a tunnel.
+        req.decap_any = true;
+        sai_ip_address_t src_addr = src_ip;
+        sai_ip_address_t dst_addr = dst_ip;
+        sai_ip_address_t_to_vpp_ip_addr_t(src_addr, req.src_address);
+        sai_ip_address_t_to_vpp_ip_addr_t(dst_addr, req.dst_address);
+
+        TunnelVPPData tunnel_data;
+        tunnel_data.ip_vrf = vrf;
+        tunnel_data.vni = vni;
+
+        // The neighbor and the interface MAC are for a route next hop that
+        // later shares the tunnel; the protection node does not use them.
+        if (create_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data()) != SAI_STATUS_SUCCESS) {
+            return SAI_STATUS_FAILURE;
+        }
+        if (create_vpp_vxlan_decap(tunnel_data) != SAI_STATUS_SUCCESS) {
+            remove_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data());
+            return SAI_STATUS_FAILURE;
+        }
+
+        SharedVxlanEncapTunnel shared{};
+        shared.req = req;
+        shared.tunnel_data = tunnel_data;
+        shared.decap_owners.insert(nexthop_oid);
+        shared.protection_owners.emplace(nexthop_oid, 1);
+        shared_it = m_shared_encap_tunnels.emplace(key, std::move(shared)).first;
+    } else {
+        SharedVxlanEncapTunnel& shared = shared_it->second;
+        auto prot_it = shared.protection_owners.find(nexthop_oid);
+        if (prot_it != shared.protection_owners.end()) {
+            ++prot_it->second;
+        } else {
+            if (!shared.decap_owners.empty() && shared.tunnel_data.ip_vrf &&
+                shared.tunnel_data.ip_vrf->m_obj_id != vrf->m_obj_id) {
+                SWSS_LOG_ERROR("VXLAN tunnel VNI %u already decapsulates into another VRF", vni);
+                return SAI_STATUS_FAILURE;
+            }
+            if (shared.decap_owners.empty()) {
+                TunnelVPPData decap_data = shared.tunnel_data;
+                decap_data.ip_vrf = vrf;
+                if (create_vpp_vxlan_decap(decap_data) != SAI_STATUS_SUCCESS) {
+                    return SAI_STATUS_FAILURE;
+                }
+                shared.tunnel_data = decap_data;
+                refresh_l3_vni_router_mac(vrf->m_obj_id);
+            }
+            shared.decap_owners.insert(nexthop_oid);
+            shared.protection_owners.emplace(nexthop_oid, 1);
+        }
+    }
+
+    out.key = key;
+    out.sw_if_index = shared_it->second.tunnel_data.sw_if_index;
+    out.dst_mac = dst_mac;
+    return SAI_STATUS_SUCCESS;
+}
+
+sai_status_t
+TunnelManager::release_protection_vxlan_tunnel(
+    _In_ sai_object_id_t nexthop_oid,
+    _In_ const L2TunnelKey& key)
+{
+    SWSS_LOG_ENTER();
+
+    auto shared_it = m_shared_encap_tunnels.find(key);
+    if (shared_it == m_shared_encap_tunnels.end()) {
+        return SAI_STATUS_SUCCESS;
+    }
+    SharedVxlanEncapTunnel& shared = shared_it->second;
+    auto prot_it = shared.protection_owners.find(nexthop_oid);
+    if (prot_it == shared.protection_owners.end()) {
+        return SAI_STATUS_SUCCESS;
+    }
+    if (prot_it->second > 1) {
+        --prot_it->second;
+        return SAI_STATUS_SUCCESS;
+    }
+
+    const bool last_decap = shared.decap_owners.size() == 1 &&
+                            shared.decap_owners.count(nexthop_oid) != 0;
+    const bool last_user = shared.encap_owners.empty() && shared.protection_owners.size() == 1;
+
+    // as in release_shared_vxlan_encap: the decap goes before the tunnel,
+    // and comes back if the tunnel delete fails
+    if (last_decap && remove_vpp_vxlan_decap(shared.tunnel_data) != SAI_STATUS_SUCCESS) {
+        return SAI_STATUS_FAILURE;
+    }
+    if (last_user) {
+        // VPP deletes a neighbor by its address, whatever its MAC
+        if (remove_vpp_vxlan_encap(shared.req, shared.tunnel_data, false,
+                                   nullptr) != SAI_STATUS_SUCCESS) {
+            if (last_decap && create_vpp_vxlan_decap(shared.tunnel_data) != SAI_STATUS_SUCCESS) {
+                SWSS_LOG_ERROR("Failed to restore decap of VXLAN tunnel sw_if %u VNI %u",
+                               shared.tunnel_data.sw_if_index, shared.req.vni);
+            }
+            return SAI_STATUS_FAILURE;
+        }
+        m_shared_encap_tunnels.erase(shared_it);
+        return SAI_STATUS_SUCCESS;
+    }
+
+    if (last_decap) {
+        shared.tunnel_data.bd_id = 0;
+        shared.tunnel_data.ip_vrf = nullptr;
+        shared.tunnel_data.has_decap_router_mac = false;
+    }
+    shared.decap_owners.erase(nexthop_oid);
+    shared.protection_owners.erase(prot_it);
+    return SAI_STATUS_SUCCESS;
+}
 sai_status_t
 TunnelManager::create_tunnel_encap_nexthop(
                     _In_ const std::string& serializedObjectId,
@@ -1141,18 +1402,10 @@ TunnelManager::create_vpp_vxlan_encap(
     std::array<uint8_t, 6>      local_mac = {};
 
     if (!skip_neighbor) {
-        if (!tunnel_data.ip_vrf || !get_vr_router_mac(tunnel_data.ip_vrf->m_obj_id, local_mac)) {
-            sai_attribute_t switch_mac_attr{};
-            switch_mac_attr.id = SAI_SWITCH_ATTR_SRC_MAC_ADDRESS;
-            sai_status_t status = m_switch_db->get(SAI_OBJECT_TYPE_SWITCH,
-                                                    m_switch_db->m_switch_id, 1,
-                                                    &switch_mac_attr);
-            if (status != SAI_STATUS_SUCCESS) {
-                SWSS_LOG_ERROR("Failed to read switch source MAC for VXLAN encapsulation: %d",
-                               status);
-                return status;
-            }
-            memcpy(local_mac.data(), switch_mac_attr.value.mac, local_mac.size());
+        sai_status_t status = get_vxlan_inner_src_mac(
+            tunnel_data.ip_vrf ? tunnel_data.ip_vrf->m_obj_id : SAI_NULL_OBJECT_ID, local_mac);
+        if (status != SAI_STATUS_SUCCESS) {
+            return status;
         }
     }
 

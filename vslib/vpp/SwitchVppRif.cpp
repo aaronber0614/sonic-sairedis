@@ -3382,6 +3382,10 @@ sai_status_t SwitchVpp::createRouterif(
             {
                 m_tunnel_mgr.refresh_l3_vni_router_mac(attr_vr->value.oid);
             }
+
+            // a VLAN RIF sets its bridge ports' VRF, and the first RIF of a
+            // VRF can give it its VPP table
+            resyncBridgePortProtections();
         }
     }
 
@@ -3423,6 +3427,7 @@ sai_status_t SwitchVpp::removeRouterif(
     if (removed_vlan_rif_vr != SAI_NULL_OBJECT_ID)
     {
         m_tunnel_mgr.refresh_l3_vni_router_mac(removed_vlan_rif_vr);
+        resyncBridgePortProtections();
     }
 
     return SAI_STATUS_SUCCESS;

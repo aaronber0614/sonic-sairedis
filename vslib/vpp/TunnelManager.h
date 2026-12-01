@@ -330,6 +330,51 @@ namespace saivs
         void refresh_l3_vni_router_mac(
             _In_ sai_object_id_t vr_oid);
 
+        /**
+         * @brief The VPP VXLAN tunnel a bridge-port protection member uses.
+         */
+        struct ProtectionTunnel {
+            L2TunnelKey key;
+            uint32_t sw_if_index = 0;
+            // inner destination MAC: the peer's router MAC
+            std::array<uint8_t, 6> dst_mac = {};
+        };
+
+        /**
+         * @brief Take a reference on the L3 VXLAN tunnel of a bridge-port
+         * protection next hop (TYPE BRIDGE_PORT, IP and TUNNEL_ID).
+         *
+         * The VNI is the L3VNI that the tunnel's VR->VNI encap map gives
+         * @p vr_oid, the VRF of the protected bridge port, and the tunnel
+         * decapsulates into that VRF. The tunnel is the one an EVPN route
+         * next hop to the same peer and VNI uses, shared with it; protection
+         * never changes the neighbor such a next hop set on it.
+         *
+         * @return SAI_STATUS_ITEM_NOT_FOUND when the tunnel's maps do not yet
+         *         take the VRF to a VNI and that VNI back to the VRF, or the
+         *         VRF has no VPP table yet; another error status on failure.
+         */
+        sai_status_t acquire_protection_vxlan_tunnel(
+            _In_ sai_object_id_t nexthop_oid,
+            _In_ sai_object_id_t vr_oid,
+            _Out_ ProtectionTunnel& out);
+
+        /**
+         * @brief Drop a reference acquire_protection_vxlan_tunnel took; the
+         * VPP tunnel goes once nothing uses it.
+         */
+        sai_status_t release_protection_vxlan_tunnel(
+            _In_ sai_object_id_t nexthop_oid,
+            _In_ const L2TunnelKey& key);
+
+        /**
+         * @brief Inner source MAC of VXLAN traffic routed in @p vr_oid: the
+         * VRF's router MAC, else the switch source MAC.
+         */
+        sai_status_t get_vxlan_inner_src_mac(
+            _In_ sai_object_id_t vr_oid,
+            _Out_ std::array<uint8_t, 6>& mac);
+
     private:
         SwitchVpp* m_switch_db;
         std::array<uint8_t, 6> m_router_mac;
@@ -395,6 +440,11 @@ namespace saivs
             TunnelVPPData tunnel_data;
             std::vector<std::pair<sai_object_id_t, std::array<uint8_t, 6>>> encap_owners;
             std::set<sai_object_id_t> decap_owners;
+            // Bridge-port protection next hops using the tunnel, each with
+            // the number of references taken on it. They keep the tunnel
+            // and own its decap, but never set its neighbor: the protection
+            // node writes its own inner Ethernet header.
+            std::map<sai_object_id_t, uint32_t> protection_owners;
         };
         std::map<L2TunnelKey, SharedVxlanEncapTunnel> m_shared_encap_tunnels;
         // One next hop can select a different mapped VNI for each route VRF.

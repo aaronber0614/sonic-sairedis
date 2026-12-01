@@ -2285,6 +2285,79 @@ namespace saivs
             TunnelManagerSRv6 m_tunnel_mgr_srv6;
             TunnelManagerIpIp m_tunnel_mgr_ipip;
 
+        protected: // bridge-port protection (SwitchVppBridgePortProtection.cpp)
+
+            /*
+             * A protection next hop group attached to a bridge port moves
+             * traffic for that port between the port and VXLAN tunnels to the
+             * group members, through the sonic-ext l2-protection node on the
+             * port's VPP interface. These keep that node in step with SAI: the
+             * group, its members and the committed path (PROTECTION_STATE).
+             */
+            virtual sai_status_t setBridgePort(
+                    _In_ sai_object_id_t bridgePortId,
+                    _In_ const sai_attribute_t* attr) override;
+
+            /*
+             * Program VPP for the bridge port as SAI holds it: an entry with
+             * the group's tunnels, or no entry without a group. On failure VPP
+             * and the held tunnels are as they were. With force, the entry is
+             * pushed even if unchanged; VPP turns the node off on an interface
+             * that joins or leaves a bridge domain, and a push turns it back
+             * on. A forced sync that fails pushes the entry VPP has again.
+             */
+            sai_status_t syncBridgePortProtection(
+                    _In_ sai_object_id_t bridgePortId,
+                    _In_ bool force = false);
+
+            sai_status_t removeBridgePortProtection(
+                    _In_ sai_object_id_t bridgePortId);
+
+            /*
+             * Resync the bridge ports that have a protection entry, or only
+             * those using group nhgId. A failure is logged, not returned: the
+             * change that triggered the resync has been made already.
+             */
+            void resyncBridgePortProtections(
+                    _In_ sai_object_id_t nhgId = SAI_NULL_OBJECT_ID);
+
+            // VRF of the bridge port's traffic: its VLANs' router interface,
+            // else the default virtual router
+            sai_object_id_t bridgePortProtectionVrf(
+                    _In_ sai_object_id_t bridgePortId);
+
+            // VPP has the sonic-ext l2-protection API, and the feature is on
+            bool bridgePortProtectionSupported();
+
+            /*
+             * Release tunnel references. A reference whose release fails in VPP
+             * is kept and retried by the next call, so its tunnel isn't leaked.
+             */
+            void releaseBridgePortProtectionTunnels(
+                    _In_ const std::vector<std::pair<sai_object_id_t, TunnelManager::L2TunnelKey>>& held);
+
+            struct BridgePortProtection
+            {
+                sai_object_id_t nhg_oid = SAI_NULL_OBJECT_ID;
+
+                uint32_t sw_if_index = ~0u;
+
+                bool active = false;
+
+                std::array<uint8_t, 6> src_mac = {};
+
+                // tunnel sw_if_index and inner destination MAC, as pushed
+                std::vector<std::pair<uint32_t, std::array<uint8_t, 6>>> members;
+
+                // tunnel references taken for the members
+                std::vector<std::pair<sai_object_id_t, TunnelManager::L2TunnelKey>> held;
+            };
+
+            std::map<sai_object_id_t, BridgePortProtection> m_bp_protection;
+
+            // tunnel references whose release failed, to retry
+            std::vector<std::pair<sai_object_id_t, TunnelManager::L2TunnelKey>> m_bp_protection_unreleased;
+
         protected: // switch capability related
             virtual sai_status_t set_acl_capabilities() override;
 

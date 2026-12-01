@@ -269,6 +269,24 @@ struct VppMock
     int vxlanTunnelDelResult = 0;
     int nbrAddDelResult = 0;
 
+    /*
+     * sonic-ext L2 protection: what VPP holds, by protected sw_if_index. A
+     * failing set or del changes nothing.
+     */
+    struct L2Protection
+    {
+        bool active = false;
+        std::array<uint8_t, 6> srcMac = {};
+        // (tunnel sw_if_index, inner destination MAC), in the order pushed
+        std::vector<std::pair<uint32_t, std::array<uint8_t, 6>>> members;
+    };
+    bool l2ProtSupported = true;
+    int l2ProtSetResult = 0;
+    int l2ProtDelResult = 0;
+    unsigned int l2ProtSetCalls = 0;
+    unsigned int l2ProtDelCalls = 0;
+    std::map<uint32_t, L2Protection> l2Prot;
+
     void reset();
     bool isAdminUp(const std::string& hwif) const;
     std::vector<VppCall> callsTo(const std::string& api, const std::string& name) const;

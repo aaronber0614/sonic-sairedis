@@ -1113,6 +1113,60 @@ int __wrap_vpp_add_node_next(const char *node_name, const char *next_name, uint3
     return 0;
 }
 
+// sonic-ext L2 protection: kept in vppMock().l2Prot, not in calls
+bool __wrap_vpp_sonic_ext_l2_protection_supported()
+{
+    SWSS_LOG_ENTER();
+
+    return vppMock().l2ProtSupported;
+}
+
+int __wrap_vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
+                                           const uint8_t src_mac[6],
+                                           const vpp_l2_protection_member_t *members,
+                                           uint32_t n_members)
+{
+    SWSS_LOG_ENTER();
+
+    ++vppMock().l2ProtSetCalls;
+
+    if (vppMock().l2ProtSetResult != 0)
+    {
+        return vppMock().l2ProtSetResult;
+    }
+
+    VppMock::L2Protection entry;
+
+    entry.active = active;
+    std::copy(src_mac, src_mac + 6, entry.srcMac.begin());
+
+    for (uint32_t i = 0; i < n_members; i++)
+    {
+        std::array<uint8_t, 6> mac;
+
+        std::copy(members[i].dst_mac, members[i].dst_mac + 6, mac.begin());
+        entry.members.emplace_back(members[i].tunnel_sw_if_index, mac);
+    }
+
+    vppMock().l2Prot[sw_if_index] = entry;
+    return 0;
+}
+
+int __wrap_vpp_sonic_ext_l2_protection_del(uint32_t sw_if_index)
+{
+    SWSS_LOG_ENTER();
+
+    ++vppMock().l2ProtDelCalls;
+
+    if (vppMock().l2ProtDelResult != 0)
+    {
+        return vppMock().l2ProtDelResult;
+    }
+
+    vppMock().l2Prot.erase(sw_if_index);
+    return 0;
+}
+
 /*
  * vpp_nat44_* calls. Recorded as name: interface, or the mapping for a static
  * mapping; id: table, or the session count; flag: is_add or enable.

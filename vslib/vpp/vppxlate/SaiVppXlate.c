@@ -77,6 +77,9 @@
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api_enum.h>
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api_types.h>
 
+#include <vpp_plugins/sonic_ext/sonic_ext_l2_protection.api_enum.h>
+#include <vpp_plugins/sonic_ext/sonic_ext_l2_protection.api_types.h>
+
 #include <vlibmemory/vlib.api_types.h>
 #include <vlibmemory/memclnt.api_enum.h>
 
@@ -262,6 +265,24 @@
 
 #define vl_api_version(n, v) static u32 sonic_ext_tunnel_api_version = v;
 #include <vpp_plugins/sonic_ext/sonic_ext_tunnel.api.h>
+#undef vl_api_version
+
+/* sonic_ext L2 protection API inclusion (optional, see sonic_ext_l2_prot_msg_id_base) */
+
+#define vl_typedefs
+#include <vpp_plugins/sonic_ext/sonic_ext_l2_protection.api.h>
+#undef vl_typedefs
+
+#define vl_endianfun
+#include <vpp_plugins/sonic_ext/sonic_ext_l2_protection.api.h>
+#undef vl_endianfun
+
+#define vl_calcsizefun
+#include <vpp_plugins/sonic_ext/sonic_ext_l2_protection.api.h>
+#undef vl_calcsizefun
+
+#define vl_api_version(n, v) static u32 sonic_ext_l2_prot_api_version = v;
+#include <vpp_plugins/sonic_ext/sonic_ext_l2_protection.api.h>
 #undef vl_api_version
 
 /* interface API inclusion */
@@ -1851,6 +1872,20 @@ vl_api_sonic_ext_tunnel_encap_ttl_set_reply_t_handler(vl_api_sonic_ext_tunnel_en
 }
 
 static void
+vl_api_sonic_ext_l2_protection_set_reply_t_handler(vl_api_sonic_ext_l2_protection_set_reply_t *msg)
+{
+    int retval = (int)ntohl((uint32_t)msg->retval);
+    set_reply_status(retval);
+}
+
+static void
+vl_api_sonic_ext_l2_protection_del_reply_t_handler(vl_api_sonic_ext_l2_protection_del_reply_t *msg)
+{
+    int retval = (int)ntohl((uint32_t)msg->retval);
+    set_reply_status(retval);
+}
+
+static void
 vl_api_sonic_ext_feature_get_reply_t_handler(vl_api_sonic_ext_feature_get_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
@@ -2460,6 +2495,13 @@ static void vpp_base_vpe_init(void)
     _(NAT44_ED_MSG_ID(NAT44_ADD_DEL_STATIC_MAPPING_V2_REPLY), nat44_add_del_static_mapping_v2_reply) \
     _(NAT44_ED_MSG_ID(NAT44_USER_SESSION_V3_DETAILS), nat44_user_session_v3_details)
 
+#define SONIC_EXT_L2_PROT_MSG_ID(id) \
+    (VL_API_##id + sonic_ext_l2_prot_msg_id_base)
+
+#define foreach_vpe_sonic_ext_l2_prot_api_reply_msg                     \
+    _(SONIC_EXT_L2_PROT_MSG_ID(SONIC_EXT_L2_PROTECTION_SET_REPLY), sonic_ext_l2_protection_set_reply) \
+    _(SONIC_EXT_L2_PROT_MSG_ID(SONIC_EXT_L2_PROTECTION_DEL_REPLY), sonic_ext_l2_protection_del_reply)
+
 #define foreach_vpe_ext_api_reply_msg                                   \
     _(INTERFACE_MSG_ID(SW_INTERFACE_DETAILS), sw_interface_details)     \
     _(INTERFACE_MSG_ID(CREATE_LOOPBACK_INSTANCE_REPLY), create_loopback_instance_reply) \
@@ -2532,6 +2574,11 @@ static u16 sflow_msg_id_base;
  * does not load the plugin keeps working without NAT.
  */
 static u16 nat44_ed_msg_id_base = (u16) ~0;
+/*
+ * ~0 when the VPP sonic_ext plugin predates the L2 protection API: the
+ * protection calls then fail with -ENOTSUP instead of the connect asserting.
+ */
+static u16 sonic_ext_l2_prot_msg_id_base = (u16) ~0;
 static u16 sonic_ext_msg_id_base;
 static u16 sonic_ext_copp_msg_id_base;
 static u16 policer_msg_id_base;
@@ -2856,6 +2903,26 @@ static void vpp_nat44_ed_vpe_init(void)
 #undef _
 }
 
+static void vpp_sonic_ext_l2_prot_vpe_init(void)
+{
+    if (sonic_ext_l2_prot_msg_id_base == (u16) ~0)
+        return;
+
+#define _(N,n)                                                  \
+    vl_msg_api_set_handlers(N,                                  \
+                            #n,                                 \
+                            vl_api_##n##_t_handler,             \
+                            vl_noop_handler,                    \
+                            vl_api_##n##_t_endian,              \
+                            sizeof(vl_api_##n##_t), 1,          \
+                            vl_noop_handler,                    \
+                            vl_noop_handler,                    \
+                            vl_api_##n##_t_calc_size);
+
+    foreach_vpe_sonic_ext_l2_prot_api_reply_msg;
+#undef _
+}
+
 static void get_base_msg_id()
 {
     u8 *msg_base_lookup_name = format (0, "interface_%08x%c", interface_api_version, 0);
@@ -2961,6 +3028,12 @@ static void get_base_msg_id()
     nat44_ed_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
     if (nat44_ed_msg_id_base == (u16) ~0) {
         SAIVPP_WARN("VPP has no nat44_ed API (nat_plugin.so not loaded): NAT is not supported");
+    }
+
+    msg_base_lookup_name = format (0, "sonic_ext_l2_protection_%08x%c", sonic_ext_l2_prot_api_version, 0);
+    sonic_ext_l2_prot_msg_id_base = vl_client_get_first_plugin_msg_id ((char *) msg_base_lookup_name);
+    if (sonic_ext_l2_prot_msg_id_base == (u16) ~0) {
+        SAIVPP_WARN("VPP has no sonic_ext_l2_protection API: bridge port protection is not supported");
     }
 }
 
@@ -3484,6 +3557,7 @@ int init_vpp_client()
         vpp_ext_vpe_init();
         vpp_plugin_vpe_init();
         vpp_nat44_ed_vpe_init();
+        vpp_sonic_ext_l2_prot_vpe_init();
 
         rc = api_sw_interface_dump(vam);
         if (rc == 0) {
@@ -4509,6 +4583,97 @@ int vpp_sonic_ext_tunnel_encap_ttl_set(uint32_t sw_if_index, uint8_t ttl)
         SAIVPP_ERROR("%s failed(%d) sw_if_index %u ttl %u", __func__, ret, sw_if_index, ttl);
     } else {
         SAIVPP_INFO("%s sw_if_index %u ttl %u", __func__, sw_if_index, ttl);
+    }
+
+    VPP_UNLOCK();
+
+    return ret;
+}
+
+bool vpp_sonic_ext_l2_protection_supported(void)
+{
+    return sonic_ext_l2_prot_msg_id_base != (u16) ~0;
+}
+
+int vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
+                                    const uint8_t src_mac[6],
+                                    const vpp_l2_protection_member_t *members,
+                                    uint32_t n_members)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_sonic_ext_l2_protection_set_t *mp;
+    uint32_t i;
+    int ret;
+
+    if (!vpp_sonic_ext_l2_protection_supported())
+        return -ENOTSUP;
+    if (!src_mac || (n_members && !members) || n_members > VPP_L2_PROTECTION_MAX_MEMBERS)
+        return -EINVAL;
+
+    init_vpp_client();
+
+    VPP_LOCK();
+
+    __plugin_msg_base = sonic_ext_l2_prot_msg_id_base;
+
+    M22 (SONIC_EXT_L2_PROTECTION_SET, mp, sizeof (vl_api_sonic_ext_l2_protection_member_t) * n_members);
+    mp->sw_if_index = htonl(sw_if_index);
+    mp->active = active;
+    memcpy(mp->src_mac, src_mac, sizeof(mp->src_mac));
+    mp->n_members = (u8) n_members;
+    for (i = 0; i < n_members; i++) {
+        mp->members[i].tunnel_sw_if_index = htonl(members[i].tunnel_sw_if_index);
+        memcpy(mp->members[i].dst_mac, members[i].dst_mac, sizeof(mp->members[i].dst_mac));
+    }
+
+    S (mp);
+    WR (ret);
+
+    if (ret == VNET_API_ERROR_FEATURE_DISABLED) {
+        ret = -ENOTSUP;
+    }
+    if (ret) {
+        SAIVPP_ERROR("%s failed(%d) sw_if_index %u active %d members %u",
+                     __func__, ret, sw_if_index, active, n_members);
+    } else {
+        SAIVPP_INFO("%s sw_if_index %u active %d members %u",
+                    __func__, sw_if_index, active, n_members);
+    }
+
+    VPP_UNLOCK();
+
+    return ret;
+}
+
+int vpp_sonic_ext_l2_protection_del(uint32_t sw_if_index)
+{
+    vat_main_t *vam = &vat_main;
+    vl_api_sonic_ext_l2_protection_del_t *mp;
+    int ret;
+
+    if (!vpp_sonic_ext_l2_protection_supported())
+        return -ENOTSUP;
+
+    init_vpp_client();
+
+    VPP_LOCK();
+
+    __plugin_msg_base = sonic_ext_l2_prot_msg_id_base;
+
+    M (SONIC_EXT_L2_PROTECTION_DEL, mp);
+    mp->sw_if_index = htonl(sw_if_index);
+
+    S (mp);
+    WR (ret);
+
+    ret = vpp_normalize_ret(ret, true, __func__);
+    if (ret == VNET_API_ERROR_FEATURE_DISABLED) {
+        ret = -ENOTSUP;
+    }
+    if (ret) {
+        SAIVPP_ERROR("%s failed(%d) sw_if_index %u", __func__, ret, sw_if_index);
+    } else {
+        SAIVPP_INFO("%s sw_if_index %u", __func__, sw_if_index);
     }
 
     VPP_UNLOCK();

@@ -2589,6 +2589,7 @@ sai_status_t SwitchVpp::vpp_update_bvi_interface(
         if (get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif_obj_id, 1, &vr_attr) == SAI_STATUS_SUCCESS)
         {
             m_tunnel_mgr.refresh_l3_vni_router_mac(vr_attr.value.oid);
+            resyncBridgePortProtections();
         }
     }
 

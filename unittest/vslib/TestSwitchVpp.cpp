@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -5647,6 +5648,17 @@ TEST_F(SwitchVppBridgePortProtection, ChecksAndStateGoThroughDispatch)
     attr.id = SAI_PORT_ATTR_ADMIN_STATE;
     auto port = createInternal(SAI_OBJECT_TYPE_PORT, {attr});
 
+    // the attached group is pushed to the port's VPP interface, with the
+    // switch MAC as the inner source MAC of the default virtual router
+    ASSERT_NE(nullptr, m_sw->m_ifaceRegistry.addPhysicalPort("bobm1", "Ethernet4", port));
+    vppMock().swIfIndexByName["bobm1"] = 7;
+    vppMock().enabledFeatures.insert("l2-protection");
+
+    attr.id = SAI_SWITCH_ATTR_SRC_MAC_ADDRESS;
+    memset(attr.value.mac, 0x22, sizeof(sai_mac_t));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setSwitch(attr));
+    vppMock().calls.clear();
+
     std::vector<sai_attribute_t> bpAttrs(2);
     bpAttrs[0].id = SAI_BRIDGE_PORT_ATTR_TYPE;
     bpAttrs[0].value.s32 = SAI_BRIDGE_PORT_TYPE_PORT;
@@ -5672,10 +5684,13 @@ TEST_F(SwitchVppBridgePortProtection, ChecksAndStateGoThroughDispatch)
 
     value.oid = group;
     ASSERT_EQ(SAI_STATUS_SUCCESS, setAttr(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID, value));
+    ASSERT_EQ(1u, vppMock().l2Prot.count(7));
+    EXPECT_FALSE(vppMock().l2Prot.at(7).active);
     value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
     ASSERT_EQ(SAI_STATUS_SUCCESS, setAttr(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, value));
     value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO;
     ASSERT_EQ(SAI_STATUS_SUCCESS, setAttr(bp, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, value));
+    EXPECT_TRUE(vppMock().l2Prot.at(7).active);
 
     attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE;
     attr.value.s32 = -1;
@@ -5691,4 +5706,827 @@ TEST_F(SwitchVppBridgePortProtection, ChecksAndStateGoThroughDispatch)
                 m_switchId, static_cast<uint32_t>(bpAttrs.size()), bpAttrs.data()));
     EXPECT_EQ(0u, m_sw->m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT).count(sai_serialize_object_id(rejected)));
     EXPECT_TRUE(vppMock().calls.empty());
+}
+
+/*
+ * Bridge port protection in VPP: a bridge port of a physical port, tagged in
+ * VLAN 100, which is routed in virtual router A, whose L3VNI 1000 the tunnel
+ * maps both ways. The group members are bridge-port next hops to remote VTEPs
+ * over that tunnel. vppMock().l2Prot holds what VPP was given.
+ */
+class SwitchVppBridgePortProtectionVpp : public SwitchVppTunnelNexthop
+{
+    protected:
+
+        void SetUp() override
+        {
+            SwitchVppTunnelNexthop::SetUp();
+
+            if (HasFatalFailure())
+            {
+                return;
+            }
+
+            sai_attribute_t attr;
+
+            attr.id = SAI_VIRTUAL_ROUTER_ATTR_SRC_MAC_ADDRESS;
+            memcpy(attr.value.mac, VR_MAC, sizeof(sai_mac_t));
+
+            ASSERT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->set(SAI_OBJECT_TYPE_VIRTUAL_ROUTER, sid(m_vrA), &attr));
+
+            m_port = registerPort("bobm1", "Ethernet4", PORT_SW_IF_INDEX);
+            m_bp = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+
+            auto battrs = bridgePortAttrs(m_port);
+
+            ASSERT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->create_internal(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(m_bp), m_switchId,
+                        static_cast<uint32_t>(battrs.size()), battrs.data()));
+
+            sai_object_id_t rif;
+
+            ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrA, 100, nullptr, &rif));
+
+            attr.id = SAI_ROUTER_INTERFACE_ATTR_VLAN_ID;
+
+            ASSERT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid(rif), 1, &attr));
+
+            m_vlan = attr.value.oid;
+            m_member = addVlanMember(m_vlan, m_bp);
+
+            ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, &m_decapEntry));
+
+            vppMock().calls.clear();
+            vppMock().l2Prot.clear();
+            vppMock().l2ProtSetCalls = 0;
+            vppMock().l2ProtDelCalls = 0;
+            vppMock().enabledFeatures.insert("l2-protection");
+            g_vxlanTunnelDst.clear();
+        }
+
+        static std::string sid(
+                sai_object_id_t oid)
+        {
+            SWSS_LOG_ENTER();
+
+            return sai_serialize_object_id(oid);
+        }
+
+        static std::array<uint8_t, 6> macOf(
+                const uint8_t *mac)
+        {
+            SWSS_LOG_ENTER();
+
+            std::array<uint8_t, 6> out;
+
+            memcpy(out.data(), mac, out.size());
+
+            return out;
+        }
+
+        // a port whose VPP interface has the given sw_if_index
+        sai_object_id_t registerPort(
+                const std::string& hwif,
+                const std::string& osif,
+                uint32_t swIfIndex)
+        {
+            SWSS_LOG_ENTER();
+
+            auto port = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_PORT, m_switchId);
+
+            sai_attribute_t pattr;
+
+            pattr.id = SAI_PORT_ATTR_ADMIN_STATE;
+            pattr.value.booldata = false;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->create_internal(SAI_OBJECT_TYPE_PORT, sid(port), m_switchId, 1, &pattr));
+            EXPECT_NE(nullptr, m_sw->m_ifaceRegistry.addPhysicalPort(hwif, osif, port));
+
+            vppMock().swIfIndexByName[hwif] = swIfIndex;
+
+            return port;
+        }
+
+        static std::vector<sai_attribute_t> bridgePortAttrs(
+                sai_object_id_t port)
+        {
+            SWSS_LOG_ENTER();
+
+            std::vector<sai_attribute_t> attrs(2);
+
+            attrs[0].id = SAI_BRIDGE_PORT_ATTR_TYPE;
+            attrs[0].value.s32 = SAI_BRIDGE_PORT_TYPE_PORT;
+            attrs[1].id = SAI_BRIDGE_PORT_ATTR_PORT_ID;
+            attrs[1].value.oid = port;
+
+            return attrs;
+        }
+
+        sai_object_id_t addVlanMember(
+                sai_object_id_t vlan,
+                sai_object_id_t bridgePort)
+        {
+            SWSS_LOG_ENTER();
+
+            auto member = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_VLAN_MEMBER, m_switchId);
+
+            sai_attribute_t attrs[3];
+
+            attrs[0].id = SAI_VLAN_MEMBER_ATTR_VLAN_ID;
+            attrs[0].value.oid = vlan;
+            attrs[1].id = SAI_VLAN_MEMBER_ATTR_BRIDGE_PORT_ID;
+            attrs[1].value.oid = bridgePort;
+            attrs[2].id = SAI_VLAN_MEMBER_ATTR_VLAN_TAGGING_MODE;
+            attrs[2].value.s32 = SAI_VLAN_TAGGING_MODE_TAGGED;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->create(SAI_OBJECT_TYPE_VLAN_MEMBER, sid(member), m_switchId, 3, attrs));
+
+            return member;
+        }
+
+        sai_object_id_t createVlan(
+                uint16_t vlanId)
+        {
+            SWSS_LOG_ENTER();
+
+            auto vlan = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_VLAN, m_switchId);
+
+            sai_attribute_t attr;
+
+            attr.id = SAI_VLAN_ATTR_VLAN_ID;
+            attr.value.u16 = vlanId;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->create_internal(SAI_OBJECT_TYPE_VLAN, sid(vlan), m_switchId, 1, &attr));
+
+            return vlan;
+        }
+
+        // what orchagent creates for a remote VTEP sharing the protected ES
+        sai_object_id_t createProtectionNexthop(
+                const char *peer)
+        {
+            SWSS_LOG_ENTER();
+
+            auto nh = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_NEXT_HOP, m_switchId);
+
+            sai_attribute_t attrs[3];
+
+            attrs[0].id = SAI_NEXT_HOP_ATTR_TYPE;
+            attrs[0].value.s32 = SAI_NEXT_HOP_TYPE_BRIDGE_PORT;
+            attrs[1].id = SAI_NEXT_HOP_ATTR_IP;
+            attrs[1].value.ipaddr = ipv4(peer);
+            attrs[2].id = SAI_NEXT_HOP_ATTR_TUNNEL_ID;
+            attrs[2].value.oid = m_tunnel;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->create(SAI_OBJECT_TYPE_NEXT_HOP, sid(nh), m_switchId, 3, attrs));
+
+            return nh;
+        }
+
+        sai_object_id_t createGroup()
+        {
+            SWSS_LOG_ENTER();
+
+            auto group = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_NEXT_HOP_GROUP, m_switchId);
+
+            sai_attribute_t attr;
+
+            attr.id = SAI_NEXT_HOP_GROUP_ATTR_TYPE;
+            attr.value.s32 = SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->create(SAI_OBJECT_TYPE_NEXT_HOP_GROUP, sid(group), m_switchId, 1, &attr));
+
+            return group;
+        }
+
+        sai_object_id_t addGroupMember(
+                sai_object_id_t group,
+                sai_object_id_t nh)
+        {
+            SWSS_LOG_ENTER();
+
+            auto member = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, m_switchId);
+
+            sai_attribute_t attrs[2];
+
+            attrs[0].id = SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_GROUP_ID;
+            attrs[0].value.oid = group;
+            attrs[1].id = SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID;
+            attrs[1].value.oid = nh;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->create(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member), m_switchId, 2, attrs));
+
+            return member;
+        }
+
+        sai_status_t setGroup(
+                sai_object_id_t group)
+        {
+            SWSS_LOG_ENTER();
+
+            sai_attribute_t attr;
+
+            attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+            attr.value.oid = group;
+
+            return m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(m_bp), &attr);
+        }
+
+        sai_status_t setAdminMode(
+                int32_t mode)
+        {
+            SWSS_LOG_ENTER();
+
+            sai_attribute_t attr;
+
+            attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+            attr.value.s32 = mode;
+
+            return m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(m_bp), &attr);
+        }
+
+        sai_attribute_value_t bridgePortAttr(
+                sai_attr_id_t id)
+        {
+            SWSS_LOG_ENTER();
+
+            sai_attribute_t attr = {};
+
+            attr.id = id;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->get(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(m_bp), 1, &attr));
+
+            return attr.value;
+        }
+
+        int32_t state()
+        {
+            SWSS_LOG_ENTER();
+
+            return bridgePortAttr(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE).s32;
+        }
+
+        // what VPP holds for an interface, or null
+        static const VppMock::L2Protection* vppEntry(
+                uint32_t swIfIndex = PORT_SW_IF_INDEX)
+        {
+            SWSS_LOG_ENTER();
+
+            auto it = vppMock().l2Prot.find(swIfIndex);
+
+            return it == vppMock().l2Prot.end() ? nullptr : &it->second;
+        }
+
+        static bool tunnelUp(
+                const char *peer,
+                uint32_t vni = 1000)
+        {
+            SWSS_LOG_ENTER();
+
+            return vppMock().activeVxlanTunnels.count(
+                    std::string("10.0.0.1|") + peer + "|" + std::to_string(vni)) != 0;
+        }
+
+        static size_t tunnelAdds()
+        {
+            SWSS_LOG_ENTER();
+
+            auto calls = vppCallsTo("vpp_vxlan_tunnel_add_del");
+
+            return static_cast<size_t>(std::count_if(calls.begin(), calls.end(),
+                        [](const VppCall& c) { return c.flag; }));
+        }
+
+        // the sw_if_index of the last tunnel added to a VTEP for a VNI, or ~0
+        static uint32_t tunnelIndex(
+                const char *peer,
+                uint32_t vni = 1000)
+        {
+            SWSS_LOG_ENTER();
+
+            uint32_t found = ~0u;
+
+            for (const auto& c: vppCallsTo("vpp_vxlan_tunnel_add_del"))
+            {
+                auto dst = g_vxlanTunnelDst.find(c.sub_id);
+
+                if (c.flag && c.id == vni && dst != g_vxlanTunnelDst.end() && dst->second == peer)
+                {
+                    found = c.sub_id;
+                }
+            }
+
+            return found;
+        }
+
+        std::pair<uint32_t, std::array<uint8_t, 6>> memberTo(
+                const char *peer)
+        {
+            SWSS_LOG_ENTER();
+
+            return { tunnelIndex(peer), m_sw->m_tunnel_mgr.get_router_mac() };
+        }
+
+        static constexpr uint32_t PORT_SW_IF_INDEX = 7;
+
+        static constexpr uint8_t VR_MAC[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+
+        sai_object_id_t m_port = SAI_NULL_OBJECT_ID;
+        sai_object_id_t m_bp = SAI_NULL_OBJECT_ID;
+        sai_object_id_t m_vlan = SAI_NULL_OBJECT_ID;
+        sai_object_id_t m_member = SAI_NULL_OBJECT_ID;
+        sai_object_id_t m_decapEntry = SAI_NULL_OBJECT_ID;
+};
+
+constexpr uint32_t SwitchVppBridgePortProtectionVpp::PORT_SW_IF_INDEX;
+constexpr uint8_t SwitchVppBridgePortProtectionVpp::VR_MAC[6];
+
+/*
+ * Attaching a group programs the port standby, with a VXLAN tunnel per
+ * member on the L3VNI of the port's VRF, in member creation order. Members
+ * of a group no bridge port uses program nothing.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, AttachPushesStandbyMembersOverTheL3VniTunnels)
+{
+    auto nh2 = createProtectionNexthop("10.0.0.2");
+    auto nh3 = createProtectionNexthop("10.0.0.3");
+    auto group = createGroup();
+
+    addGroupMember(group, nh2);
+    addGroupMember(group, nh3);
+
+    EXPECT_EQ(0u, tunnelAdds());
+    EXPECT_EQ(0u, vppMock().l2ProtSetCalls);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+    auto tunnels = vppCallsTo("vpp_vxlan_tunnel_add_del");
+
+    ASSERT_EQ(2u, tunnels.size());
+    EXPECT_EQ(1000u, tunnels[0].id);
+    EXPECT_EQ(1000u, tunnels[1].id);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+    EXPECT_TRUE(tunnelUp("10.0.0.3"));
+    EXPECT_TRUE(g_vxlanTunnelDecapAny.at(tunnelIndex("10.0.0.2")));
+
+    auto entry = vppEntry();
+
+    ASSERT_NE(nullptr, entry);
+    EXPECT_FALSE(entry->active);
+    EXPECT_EQ(macOf(VR_MAC), entry->srcMac);
+    ASSERT_EQ(2u, entry->members.size());
+    EXPECT_EQ(memberTo("10.0.0.2"), entry->members[0]);
+    EXPECT_EQ(memberTo("10.0.0.3"), entry->members[1]);
+
+    EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY, state());
+    EXPECT_EQ(group, bridgePortAttr(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID).oid);
+}
+
+/*
+ * The administrative mode and the switchover trigger move the path VPP
+ * forwards on, AUTO keeps it, and a push VPP already has is not repeated.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, AdminModeAndSwitchoverSelectTheActivePath)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_FALSE(vppEntry()->active);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setAdminMode(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION));
+    EXPECT_TRUE(vppEntry()->active);
+    EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION, state());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setAdminMode(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY));
+    EXPECT_FALSE(vppEntry()->active);
+    EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY, state());
+
+    auto sets = vppMock().l2ProtSetCalls;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setAdminMode(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO));
+    EXPECT_FALSE(vppEntry()->active);
+    EXPECT_EQ(sets, vppMock().l2ProtSetCalls);
+
+    sai_attribute_t attr;
+
+    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_SET_SWITCHOVER;
+    attr.value.booldata = true;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(m_bp), &attr));
+    EXPECT_TRUE(vppEntry()->active);
+    EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION, state());
+}
+
+/*
+ * Group members follow while the group is attached, and the tunnel of a
+ * removed member goes with it. Removing a member must not need a next hop a
+ * route could use.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, MembersFollowTheAttachedGroup)
+{
+    auto group = createGroup();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(vppEntry()->members.empty());
+
+    auto nh = createProtectionNexthop("10.0.0.2");
+    auto member = addGroupMember(group, nh);
+
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(memberTo("10.0.0.2"), vppEntry()->members[0]);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, sid(member)));
+    EXPECT_TRUE(vppEntry()->members.empty());
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(nh)));
+}
+
+/*
+ * A member is usable once its VRF's VNI decapsulates back into that VRF, and
+ * stops being usable when that mapping goes.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, MembersWaitForTheL3VniDecapMapping)
+{
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sid(m_decapEntry)));
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(vppEntry()->members.empty());
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, &m_decapEntry));
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(memberTo("10.0.0.2"), vppEntry()->members[0]);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sid(m_decapEntry)));
+    EXPECT_TRUE(vppEntry()->members.empty());
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+}
+
+/*
+ * The inner destination MAC is the tunnel's peer router MAC, else the
+ * switch's VXLAN default router MAC; the inner source MAC is the VRF's
+ * router MAC. VPP follows changes to any of them.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, InnerMacsFollowTheirAttributes)
+{
+    const uint8_t routerMac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01 };
+    const uint8_t tunnelMac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02 };
+    const uint8_t vrMac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x03 };
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+
+    sai_attribute_t attr;
+
+    attr.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC;
+    memcpy(attr.value.mac, routerMac, sizeof(sai_mac_t));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sid(m_switchId), &attr));
+    EXPECT_EQ(macOf(routerMac), vppEntry()->members[0].second);
+
+    attr.id = SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC;
+    memcpy(attr.value.mac, tunnelMac, sizeof(sai_mac_t));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_TUNNEL, sid(m_tunnel), &attr));
+    EXPECT_EQ(macOf(tunnelMac), vppEntry()->members[0].second);
+
+    attr.id = SAI_VIRTUAL_ROUTER_ATTR_SRC_MAC_ADDRESS;
+    memcpy(attr.value.mac, vrMac, sizeof(sai_mac_t));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_VIRTUAL_ROUTER, sid(m_vrA), &attr));
+    EXPECT_EQ(macOf(vrMac), vppEntry()->srcMac);
+
+    // still the one tunnel
+    EXPECT_EQ(1u, tunnelAdds());
+}
+
+/*
+ * A protection member and an EVPN route next hop to the same VTEP and L3VNI
+ * share one VPP tunnel, which stays until the last of them goes, in either
+ * order.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, TunnelIsSharedWithRouteNexthops)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    // protection first, the route next hop last
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+    sai_object_id_t routeNh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, routeNh));
+    EXPECT_EQ(1u, tunnelAdds());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_EQ(1u, vppMock().l2ProtDelCalls);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(routeNh)));
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+
+    // the route next hop first, protection last
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, routeNh));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(1u, tunnelAdds());
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(memberTo("10.0.0.2"), vppEntry()->members[0]);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(routeNh)));
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+}
+
+/*
+ * When VPP refuses a push the SAI change is refused too: the bridge port
+ * reads back as before, VPP keeps what it had, and the tunnels taken for the
+ * push are given back.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, VppFailureLeavesTheBridgePortAsItWas)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    vppMock().l2ProtSetResult = -EIO;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(group));
+    EXPECT_EQ(SAI_NULL_OBJECT_ID, bridgePortAttr(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID).oid);
+    EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE, state());
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_EQ(1u, tunnelAdds());
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+
+    vppMock().l2ProtSetResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+    vppMock().l2ProtSetResult = -EIO;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, setAdminMode(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION));
+    EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_AUTO,
+            bridgePortAttr(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE).s32);
+    EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY, state());
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_FALSE(vppEntry()->active);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+
+    // a bridge port created with the group is not created either
+    auto port = registerPort("bobm2", "Ethernet8", 8);
+    auto bp = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+    auto battrs = bridgePortAttrs(port);
+
+    battrs.emplace_back();
+    battrs.back().id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+    battrs.back().value.oid = group;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->create(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), m_switchId,
+                static_cast<uint32_t>(battrs.size()), battrs.data()));
+    EXPECT_EQ(0u, m_sw->m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT).count(sid(bp)));
+    EXPECT_EQ(nullptr, vppEntry(8));
+}
+
+/*
+ * A bridge port created with its group and administrative mode is programmed
+ * at once, on the path the mode selects.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, CreateWithTheGroupProgramsTheBridgePort)
+{
+    auto group = createGroup();
+    auto port = registerPort("bobm2", "Ethernet8", 8);
+    auto bp = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+    auto battrs = bridgePortAttrs(port);
+
+    battrs.emplace_back();
+    battrs.back().id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+    battrs.back().value.oid = group;
+    battrs.emplace_back();
+    battrs.back().id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+    battrs.back().value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->create(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), m_switchId,
+                static_cast<uint32_t>(battrs.size()), battrs.data()));
+
+    ASSERT_NE(nullptr, vppEntry(8));
+    EXPECT_TRUE(vppEntry(8)->active);
+    EXPECT_EQ(macOf(SWITCH_MAC), vppEntry(8)->srcMac);
+}
+
+/*
+ * Without the VPP node, or when VPP says it isn't supported, protection is
+ * NOT_SUPPORTED, and bridge-port groups are only advertised with the node.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, NotSupportedWithoutTheVppNode)
+{
+    int32_t types[2];
+    sai_s32_list_t list = { 1, types };
+
+    EXPECT_EQ(SAI_STATUS_BUFFER_OVERFLOW, m_sw->queryNextHopGroupTypeCapability(&list));
+    EXPECT_EQ(2u, list.count);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->queryNextHopGroupTypeCapability(&list));
+    ASSERT_EQ(2u, list.count);
+    EXPECT_EQ(SAI_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP, types[0]);
+    EXPECT_EQ(SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT, types[1]);
+
+    auto group = createGroup();
+
+    vppMock().l2ProtSetResult = -ENOTSUP;
+
+    EXPECT_EQ(SAI_STATUS_NOT_SUPPORTED, setGroup(group));
+
+    vppMock().l2ProtSetResult = 0;
+    vppMock().l2ProtSupported = false;
+
+    EXPECT_EQ(SAI_STATUS_NOT_SUPPORTED, setGroup(group));
+    EXPECT_EQ(SAI_NULL_OBJECT_ID, bridgePortAttr(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID).oid);
+    EXPECT_EQ(nullptr, vppEntry());
+
+    list.count = 2;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->queryNextHopGroupTypeCapability(&list));
+    ASSERT_EQ(1u, list.count);
+    EXPECT_EQ(SAI_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP, types[0]);
+}
+
+/*
+ * With the l2-protection feature off in VPP's startup.conf, the node is there
+ * but rejects entries, so it is treated as absent. The answer is cached per
+ * process, hence the death test, which runs in a fresh one.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, NotSupportedWhenTheFeatureIsOff)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+
+    auto check = [this]()
+    {
+        vppMock().enabledFeatures.erase("l2-protection");
+
+        int32_t types[2];
+        sai_s32_list_t list = { 2, types };
+
+        bool ok = m_sw->queryNextHopGroupTypeCapability(&list) == SAI_STATUS_SUCCESS && list.count == 1 &&
+            setGroup(createGroup()) == SAI_STATUS_NOT_SUPPORTED && vppMock().l2ProtSetCalls == 0 &&
+            vppMock().queriedFeature == "l2-protection";
+
+        _exit(ok ? 0 : 1);
+    };
+
+    ASSERT_EXIT(check(), ::testing::ExitedWithCode(0), "");
+}
+
+/*
+ * Joining a bridge domain turns VPP's L2 output features off on the
+ * interface, so a new VLAN member pushes protection again even though nothing
+ * in it changed. Changes elsewhere that leave it as it is push nothing. A
+ * member that can't be added doesn't keep the push from happening.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, VlanMembershipRepushesProtection)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+
+    auto before = *vppEntry();
+    auto sets = vppMock().l2ProtSetCalls;
+
+    addVlanMember(createVlan(200), m_bp);
+
+    EXPECT_EQ(sets + 1, vppMock().l2ProtSetCalls);
+    EXPECT_EQ(before.members, vppEntry()->members);
+    EXPECT_EQ(before.srcMac, vppEntry()->srcMac);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 300));
+    EXPECT_EQ(sets + 1, vppMock().l2ProtSetCalls);
+
+    // VPP refuses the tunnel to a new member
+    vppMock().rejectDuplicateVxlanTunnels = true;
+    vppMock().activeVxlanTunnels.insert("10.0.0.1|10.0.0.3|1000");
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.3"));
+    EXPECT_EQ(sets + 1, vppMock().l2ProtSetCalls);
+
+    addVlanMember(createVlan(400), m_bp);
+
+    EXPECT_EQ(sets + 2, vppMock().l2ProtSetCalls);
+    EXPECT_EQ(before.members, vppEntry()->members);
+}
+
+/*
+ * A tunnel VPP fails to delete is kept, and its release is retried on the
+ * next one, so it isn't leaked.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, FailedTunnelReleaseIsRetried)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_TRUE(tunnelUp("10.0.0.2"));
+
+    vppMock().vxlanTunnelDelResult = -EIO;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+
+    vppMock().vxlanTunnelDelResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(1u, tunnelAdds());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+    EXPECT_TRUE(m_sw->m_bp_protection_unreleased.empty());
+}
+
+/*
+ * A bridge port in no routed VLAN is protected in the default VRF, here with
+ * an L3VNI of its own. Removing the bridge port removes its protection and
+ * tunnels, unless VPP refuses, in which case the bridge port stays.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, DefaultVrfAndBridgePortRemove)
+{
+    // the first routed interface in the default VR registers its table 0
+    ASSERT_EQ(0, m_sw->vpp_add_ip_vrf(m_defaultVr, 0));
+    createEncapMapEntry(m_defaultVr, 3000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_defaultVr, 3000));
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_TRUE(tunnelUp("10.0.0.2", 1000));
+    EXPECT_FALSE(tunnelUp("10.0.0.2", 3000));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_VLAN_MEMBER, sid(m_member)));
+    EXPECT_FALSE(tunnelUp("10.0.0.2", 1000));
+    EXPECT_TRUE(tunnelUp("10.0.0.2", 3000));
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 3000), vppEntry()->members[0].first);
+    EXPECT_EQ(macOf(SWITCH_MAC), vppEntry()->srcMac);
+
+    // A VLAN RIF of the VRF lends its MAC as the L3VNI's, until a route
+    // through it shows it is a subnet's
+    const uint8_t sviMac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x04 };
+    sai_object_id_t svi = SAI_NULL_OBJECT_ID;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_defaultVr, 400, sviMac, &svi));
+    EXPECT_EQ(macOf(sviMac), vppEntry()->srcMac);
+
+    auto route = createIpv4Route(m_defaultVr, "10.4.0.0", "255.255.255.0", svi);
+
+    EXPECT_EQ(macOf(SWITCH_MAC), vppEntry()->srcMac);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTE_ENTRY, route));
+    EXPECT_EQ(macOf(sviMac), vppEntry()->srcMac);
+
+    vppMock().l2ProtDelResult = -EIO;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->remove(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(m_bp)));
+    EXPECT_EQ(1u, m_sw->m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT).count(sid(m_bp)));
+    EXPECT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(tunnelUp("10.0.0.2", 3000));
+
+    vppMock().l2ProtDelResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(m_bp)));
+    EXPECT_EQ(0u, m_sw->m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT).count(sid(m_bp)));
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_FALSE(tunnelUp("10.0.0.2", 3000));
+    EXPECT_TRUE(m_sw->m_bp_protection.empty());
 }

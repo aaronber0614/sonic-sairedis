@@ -395,12 +395,16 @@ SwitchVpp::removeNexthopGroupMember(
 
     auto routes = nhg_obj->get_child_objs(SAI_OBJECT_TYPE_ROUTE_ENTRY);
 
-    // Fill the nexthop group member info before removing from internal DB
+    // Fill the nexthop group member info before removing from internal DB.
+    // Only routes need it: a member of a group no route uses, such as a
+    // bridge-port protection group, may have a next hop routes can't take.
     nexthop_grp_member_t member;
-    status = buildNhgMember(*nhg_mbr_obj, member);
-    if (status != SAI_STATUS_SUCCESS) {
-        SWSS_LOG_ERROR("Failed to fill NHG member info for %s", serializedObjectId.c_str());
-        return status;
+    if (routes != nullptr) {
+        status = buildNhgMember(*nhg_mbr_obj, member);
+        if (status != SAI_STATUS_SUCCESS) {
+            SWSS_LOG_ERROR("Failed to fill NHG member info for %s", serializedObjectId.c_str());
+            return status;
+        }
     }
 
     //call remove_internal to update the mapping from NHG to NHG_MBRs

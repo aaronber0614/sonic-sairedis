@@ -1642,6 +1642,26 @@ sai_status_t SwitchVpp::create_dispatch(
     if (object_type == SAI_OBJECT_TYPE_BRIDGE_PORT)
     {
         CHECK_STATUS(validateBridgePortProtection(attr_count, attr_list));
+
+        auto group = sai_metadata_get_attr_by_id(
+                SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID, attr_count, attr_list);
+
+        if (group != nullptr && group->value.oid != SAI_NULL_OBJECT_ID)
+        {
+            CHECK_STATUS(create_internal(object_type, serializedObjectId, switch_id, attr_count, attr_list));
+
+            sai_object_id_t object_id;
+            sai_deserialize_object_id(serializedObjectId, object_id);
+
+            sai_status_t status = syncBridgePortProtection(object_id);
+
+            if (status != SAI_STATUS_SUCCESS)
+            {
+                remove_internal(object_type, serializedObjectId);
+            }
+
+            return status;
+        }
     }
 
     if (object_type == SAI_OBJECT_TYPE_DEBUG_COUNTER)
@@ -1756,6 +1776,13 @@ sai_status_t SwitchVpp::create_dispatch(
         if (status == SAI_STATUS_SUCCESS)
         {
             m_crmTracker.onNhgMemberCreated();
+
+            auto group = sai_metadata_get_attr_by_id(
+                    SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_GROUP_ID, attr_count, attr_list);
+            if (group != nullptr)
+            {
+                resyncBridgePortProtections(group->value.oid);
+            }
         }
         return status;
     }
@@ -1843,7 +1870,22 @@ sai_status_t SwitchVpp::create_dispatch(
     {
         sai_object_id_t object_id;
         sai_deserialize_object_id(serializedObjectId, object_id);
-        return createVlanMember(object_id, switch_id, attr_count, attr_list);
+        CHECK_STATUS(createVlanMember(object_id, switch_id, attr_count, attr_list));
+
+        // joining a bridge domain turns VPP's L2 output features off on the
+        // interface; the forced push turns protection back on
+        auto bp = sai_metadata_get_attr_by_id(SAI_VLAN_MEMBER_ATTR_BRIDGE_PORT_ID, attr_count, attr_list);
+        if (bp != nullptr && m_bp_protection.count(bp->value.oid))
+        {
+            sai_status_t status = syncBridgePortProtection(bp->value.oid, true);
+            if (status != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_ERROR("bridge port %s: protection resync after VLAN member create failed: %s",
+                        sai_serialize_object_id(bp->value.oid).c_str(),
+                        sai_serialize_status(status).c_str());
+            }
+        }
+        return SAI_STATUS_SUCCESS;
     }
 
     if (object_type == SAI_OBJECT_TYPE_FDB_ENTRY)
@@ -1964,6 +2006,14 @@ sai_status_t SwitchVpp::create_dispatch(
         sai_status_t status = m_tunnel_mgr.handle_l2_vxlan_tunnel_map_entry(
             serializedObjectId, attr_count, attr_list);
         if (!is_l2_vni_to_vlan) {
+            // the L3VNI maps decide which protection next hops are usable
+            auto map_type = sai_metadata_get_attr_by_id(
+                SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE, attr_count, attr_list);
+            if (map_type != nullptr &&
+                (map_type->value.s32 == SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID ||
+                 map_type->value.s32 == SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI)) {
+                resyncBridgePortProtections();
+            }
             return SAI_STATUS_SUCCESS;
         }
         if (status != SAI_STATUS_SUCCESS) {
@@ -1977,6 +2027,7 @@ sai_status_t SwitchVpp::create_dispatch(
             // An L2VNI VNI_TO_VLAN_ID mapping disqualifies that VLAN RIF from
             // being chosen as a VRF's unnumbered L3VNI SVI.
             m_tunnel_mgr.refresh_l3_vni_router_mac(SAI_NULL_OBJECT_ID);
+            resyncBridgePortProtections();
         }
         return status;
     }
@@ -2374,10 +2425,19 @@ sai_status_t SwitchVpp::remove_dispatch(
 
     if (object_type == SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER)
     {
+        auto group = stored_attr(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, serializedObjectId,
+                SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_GROUP_ID);
+        sai_object_id_t group_oid = group ? group->value.oid : SAI_NULL_OBJECT_ID;
+
         sai_status_t status = removeNexthopGroupMember(serializedObjectId);
         if (status == SAI_STATUS_SUCCESS)
         {
             m_crmTracker.onNhgMemberRemoved();
+
+            if (group_oid != SAI_NULL_OBJECT_ID)
+            {
+                resyncBridgePortProtections(group_oid);
+            }
         }
         return status;
     }
@@ -2451,7 +2511,26 @@ sai_status_t SwitchVpp::remove_dispatch(
     {
         sai_object_id_t objectId;
         sai_deserialize_object_id(serializedObjectId, objectId);
-        return removeVlanMember(objectId);
+
+        auto bp = stored_attr(SAI_OBJECT_TYPE_VLAN_MEMBER, serializedObjectId,
+                SAI_VLAN_MEMBER_ATTR_BRIDGE_PORT_ID);
+        sai_object_id_t bp_oid = bp ? bp->value.oid : SAI_NULL_OBJECT_ID;
+
+        CHECK_STATUS(removeVlanMember(objectId));
+
+        // leaving a bridge domain turns VPP's L2 output features off, and
+        // the VRF can change with the VLANs left
+        if (m_bp_protection.count(bp_oid))
+        {
+            sai_status_t status = syncBridgePortProtection(bp_oid, true);
+            if (status != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_ERROR("bridge port %s: protection resync after VLAN member remove failed: %s",
+                        sai_serialize_object_id(bp_oid).c_str(),
+                        sai_serialize_status(status).c_str());
+            }
+        }
+        return SAI_STATUS_SUCCESS;
     }
     else if (object_type == SAI_OBJECT_TYPE_LAG)
     {
@@ -2504,11 +2583,18 @@ sai_status_t SwitchVpp::remove_dispatch(
             SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE);
         bool is_l2_vni_to_vlan =
             (map_type != nullptr && map_type->value.s32 == SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID);
+        bool is_l3_vni =
+            (map_type != nullptr &&
+             (map_type->value.s32 == SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID ||
+              map_type->value.s32 == SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI));
         CHECK_STATUS(m_tunnel_mgr.handle_l2_vxlan_tunnel_map_entry_removal(
             serializedObjectId));
         CHECK_STATUS(remove_internal(object_type, serializedObjectId));
         if (is_l2_vni_to_vlan) {
             m_tunnel_mgr.refresh_l3_vni_router_mac(SAI_NULL_OBJECT_ID);
+        }
+        if (is_l2_vni_to_vlan || is_l3_vni) {
+            resyncBridgePortProtections();
         }
         return SAI_STATUS_SUCCESS;
     }
@@ -2547,6 +2633,25 @@ sai_status_t SwitchVpp::remove_dispatch(
     if (object_type == SAI_OBJECT_TYPE_NAT_ENTRY)
     {
         return m_nat.removeNatEntry(serializedObjectId);
+    }
+
+    if (object_type == SAI_OBJECT_TYPE_BRIDGE_PORT)
+    {
+        sai_object_id_t object_id;
+        sai_deserialize_object_id(serializedObjectId, object_id);
+
+        CHECK_STATUS(removeBridgePortProtection(object_id));
+
+        sai_status_t status = remove_internal(object_type, serializedObjectId);
+
+        if (status != SAI_STATUS_SUCCESS &&
+                syncBridgePortProtection(object_id) != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("bridge port %s: failed to restore protection after a failed remove",
+                    serializedObjectId.c_str());
+        }
+
+        return status;
     }
 
     return remove_internal(object_type, serializedObjectId);
@@ -2946,7 +3051,16 @@ sai_status_t SwitchVpp::set_dispatch(
                 }
         }
 
-        return set_internal(objectType, serializedObjectId, attr);
+        CHECK_STATUS(set_internal(objectType, serializedObjectId, attr));
+
+        // inner source MAC and the default inner destination MAC of protection
+        if (attr->id == SAI_SWITCH_ATTR_SRC_MAC_ADDRESS ||
+            attr->id == SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC)
+        {
+            resyncBridgePortProtections();
+        }
+
+        return SAI_STATUS_SUCCESS;
     }
 
     if (objectType == SAI_OBJECT_TYPE_ACL_ENTRY)
@@ -3064,6 +3178,17 @@ sai_status_t SwitchVpp::set_dispatch(
         sai_object_id_t vr_oid = SAI_NULL_OBJECT_ID;
         sai_deserialize_object_id(serializedObjectId, vr_oid);
         m_tunnel_mgr.refresh_l3_vni_router_mac(vr_oid);
+        resyncBridgePortProtections();
+        return SAI_STATUS_SUCCESS;
+    }
+
+    if (objectType == SAI_OBJECT_TYPE_TUNNEL &&
+        attr != nullptr &&
+        attr->id == SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC)
+    {
+        // the peer router MAC: inner destination MAC of protection members
+        CHECK_STATUS(set_internal(objectType, serializedObjectId, attr));
+        resyncBridgePortProtections();
         return SAI_STATUS_SUCCESS;
     }
 
@@ -3944,17 +4069,25 @@ sai_status_t SwitchVpp::queryNextHopGroupTypeCapability(
 {
     SWSS_LOG_ENTER();
 
-    if (enum_values_capability->count < 1)
+    // Routes take unordered ECMP only: VPP doesn't keep the bucket-to-next-hop
+    // assignment of ordered ECMP, and IpRouteNexthopGroupEntry rejects the
+    // other types. A bridge-port protection group is offered when VPP has the
+    // sonic-ext l2-protection node that carries it.
+    uint32_t count = bridgePortProtectionSupported() ? 2 : 1;
+
+    if (enum_values_capability->count < count)
     {
-        enum_values_capability->count = 1;
+        enum_values_capability->count = count;
         return SAI_STATUS_BUFFER_OVERFLOW;
     }
 
-    // VPP only supports unordered ECMP. It does not support ordered ECMP
-    // (bucket-to-nexthop assignment is not preserved) or protection groups
-    // (IpRouteNexthopGroupEntry rejects non-ECMP types).
-    enum_values_capability->count = 1;
+    enum_values_capability->count = count;
     enum_values_capability->list[0] = SAI_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP;
+
+    if (count > 1)
+    {
+        enum_values_capability->list[1] = SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT;
+    }
 
     return SAI_STATUS_SUCCESS;
 }

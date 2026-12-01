@@ -711,6 +711,7 @@ sai_status_t SwitchVpp::addIpRoute(
         sai_route_entry_t route_entry{};
         sai_deserialize_route_entry(serializedObjectId, route_entry);
         m_tunnel_mgr.refresh_l3_vni_router_mac(route_entry.vr_id);
+        resyncBridgePortProtections();
     }
 
     return SAI_STATUS_SUCCESS;
@@ -1045,6 +1046,7 @@ sai_status_t SwitchVpp::removeIpRoute(
         sai_route_entry_t route_entry{};
         sai_deserialize_route_entry(serializedObjectId, route_entry);
         m_tunnel_mgr.refresh_l3_vni_router_mac(route_entry.vr_id);
+        resyncBridgePortProtections();
     }
     m_routeStatsIndexMap.erase(serializedObjectId);
 
