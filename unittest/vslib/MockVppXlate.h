@@ -271,6 +271,30 @@ struct VppMock
     int nbrAddDelResult = 0;
 
     /*
+     * When true, vpp_vxlan_tunnel_add_del keeps VPP's VXLAN tunnel key table,
+     * "local|remote|VNI" -> sw_if_index. Patch 0017 also keys the
+     * source-independent entry of a decap_any tunnel there: for IPv4 with
+     * remote 0.0.0.0, the key of a tunnel to 0.0.0.0. An add whose key is
+     * there fails; a delete removes the tunnel its key leads to, which need
+     * not be the one asked for, and re-points the source-independent entry
+     * at another decap_any tunnel from the same local address and VNI.
+     */
+    bool modelVxlanTunnelKeys = false;
+    struct VxlanTunnel
+    {
+        std::string src;
+        std::string dst;
+        uint32_t vni = 0;
+        bool decapAny = false;
+    };
+    std::map<uint32_t, VxlanTunnel> vxlanTunnels;
+    std::map<std::string, uint32_t> vxlanTunnelKeys;
+    // the sw_if_index of each tunnel a delete removed, in order
+    std::vector<uint32_t> deletedVxlanTunnels;
+    // L2 output classify tables (IPv4, IPv6, other) bound to each sw_if_index
+    std::map<uint32_t, std::array<uint32_t, 3>> l2OutputTables;
+
+    /*
      * sonic-ext L2 protection: what VPP holds, by protected sw_if_index. A
      * failing set or del changes nothing.
      */
@@ -291,6 +315,13 @@ struct VppMock
     void reset();
     bool isAdminUp(const std::string& hwif) const;
     std::vector<VppCall> callsTo(const std::string& api, const std::string& name) const;
+
+    /**
+     * @brief The sw_if_index VPP decapsulates a VXLAN packet to local from
+     * remote with vni to, by modelVxlanTunnelKeys: the tunnel to remote, or
+     * else the source-independent entry. ~0u when neither is there.
+     */
+    uint32_t vxlanDecapLookup(const std::string& local, const std::string& remote, uint32_t vni) const;
 
     /**
      * @brief Rule set of the last vpp_pbh_table_add_replace() call, which is

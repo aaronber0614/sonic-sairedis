@@ -1186,9 +1186,9 @@ TunnelManager::acquire_protection_vxlan_tunnel(
         }
     }
 
-    // The VNI must also decapsulate into the VRF. Waiting for that entry also
-    // orders this decap_any tunnel after the L3 decap term the entry installs,
-    // which a decap_any tunnel created first would keep from being installed.
+    // The VNI must also decapsulate into the VRF: the backup path's tunnel
+    // receives as well as sends, and what the peer VTEP sends back on it
+    // has to land in the same VRF.
     bool decaps_to_vrf = false;
     for (const auto& mapper : vni != 0 ? get_tunnel_mappers(m_switch_db, tunnel_obj.get(),
                                                             SAI_TUNNEL_ATTR_DECAP_MAPPERS)
@@ -3483,14 +3483,27 @@ TunnelManager::vxlan_secondary_vtep_local_receive(
  *
  * VPP derives a tunnel's address-family from its SOURCE and then REJECTS any
  * tunnel whose src/dst families differ (vxlan_add_del_tunnel_clean_input:
- * "ip46_address_is_ip4(src) != ip46_address_is_ip4(dst)"). For IPv4 the
- * decap-only sentinel dst is the unspecified 0.0.0.0. For IPv6 the unspecified
- * :: is misclassified as IPv4 by ip46_address_is_ip4() (its top 12 bytes are
- * zero), which would fail the family-match check and reject the tunnel. So for
- * IPv6 use a non-zero, non-multicast placeholder derived from src: it is
- * guaranteed IPv6-classified and different from src. The dst is never used for
- * forwarding - decap matches the source-independent (src, vni) wildcard that
- * patch 0017 registers on tunnel add.
+ * "ip46_address_is_ip4(src) != ip46_address_is_ip4(dst)"). For IPv6 the
+ * unspecified :: is misclassified as IPv4 by ip46_address_is_ip4() (its top 12
+ * bytes are zero), which would fail the family-match check and reject the
+ * tunnel. So for IPv6 use a non-zero, non-multicast placeholder derived from
+ * src: it is guaranteed IPv6-classified and different from src.
+ *
+ * IPv4 cannot use 0.0.0.0 either. VPP keys an IPv4 tunnel on
+ * (remote | local << 32, port/fib/vni), and patch 0017 keys the
+ * source-independent entry of a decap_any tunnel on the same key with
+ * remote 0. A 0.0.0.0 dst makes the term's own key equal to that wildcard key:
+ *  - a decap_any EVPN next-hop tunnel from the same VTEP and VNI, created
+ *    first, owns the wildcard key and VPP rejects the term as a duplicate;
+ *  - created after the term, it overwrites that key, and deleting the term
+ *    then looks the key up and deletes the next-hop tunnel instead.
+ * 240.0.0.1 is reserved (class E), so no real VTEP uses it, and it is not
+ * multicast. SONiC starts VPP with "no-class-e-drop", so the FIB does not drop
+ * it: create_vxlan_decap_term binds an L2 output drop table to the term so it
+ * never sends anything.
+ *
+ * The dst is never used for forwarding - decap matches the source-independent
+ * (src, vni) wildcard that patch 0017 registers on tunnel add.
  */
 static void
 vxlan_decap_term_set_dst(_In_ const vpp_ip_addr_t& src, _Out_ vpp_ip_addr_t& dst)
@@ -3513,7 +3526,7 @@ vxlan_decap_term_set_dst(_In_ const vpp_ip_addr_t& src, _Out_ vpp_ip_addr_t& dst
         dst.addr.ip6.sin6_addr.s6_addr[0]  = 0x20;   /* non-zero, non-multicast */
     } else {
         dst.sa_family = AF_INET;
-        dst.addr.ip4.sin_addr.s_addr = 0;   /* 0.0.0.0 sentinel */
+        dst.addr.ip4.sin_addr.s_addr = htonl(0xF0000001);   /* 240.0.0.1 */
     }
 }
 
@@ -3660,10 +3673,45 @@ TunnelManager::create_vxlan_decap_term(
         return SAI_STATUS_FAILURE;
     }
 
+    // The term only decapsulates, as on an ASIC. Its BVI can still flood
+    // frames (IPv6 ND/MLD, for one) into the BD, and its placeholder dst can
+    // resolve through the underlay, so drop everything the BD sends to it.
+    {
+        uint8_t mask[16] = {0xff};
+        uint32_t table_index = ~0u;
+        if (vpp_classify_table_create(8, 4 * 1024, 0, 1, ~0u,
+                                      0 /* output miss: drop */, mask,
+                                      sizeof(mask), &table_index) != 0) {
+            SWSS_LOG_ERROR("VXLAN decap term: failed to create output guard for VNI %u", vni);
+            remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
+            rollback_bd_bvi();
+            return SAI_STATUS_FAILURE;
+        }
+        if (vpp_classify_set_interface_l2_tables_by_index(
+                tunnel_data.sw_if_index, table_index, table_index,
+                table_index, false /* output */) != 0) {
+            SWSS_LOG_ERROR("VXLAN decap term: failed to bind output guard for VNI %u", vni);
+            vpp_classify_table_delete(table_index);
+            remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
+            rollback_bd_bvi();
+            return SAI_STATUS_FAILURE;
+        }
+        tunnel_data.l2_output_drop_table_index = table_index;
+    }
+    auto remove_output_guard = [&]() {
+        SWSS_LOG_ENTER();
+        if (vpp_classify_set_interface_l2_tables_by_index(
+                tunnel_data.sw_if_index, ~0u, ~0u, ~0u, false /* output */) == 0) {
+            vpp_classify_table_delete(tunnel_data.l2_output_drop_table_index);
+        }
+        tunnel_data.l2_output_drop_table_index = ~0u;
+    };
+
     // Bridge the tunnel into the BD so decapped frames reach the BVI.
     if (set_sw_interface_l2_bridge_by_index(tunnel_data.sw_if_index, bd_id, true,
                                             VPP_API_PORT_TYPE_NORMAL) != 0) {
         SWSS_LOG_ERROR("VXLAN decap term: failed to bridge tunnel for VNI %u", vni);
+        remove_output_guard();
         remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
         rollback_bd_bvi();
         return SAI_STATUS_FAILURE;
@@ -3675,6 +3723,7 @@ TunnelManager::create_vxlan_decap_term(
         SWSS_LOG_ERROR("VXLAN decap term: failed to add VRF0 local-receive for VNI %u", vni);
         set_sw_interface_l2_bridge_by_index(tunnel_data.sw_if_index, bd_id, false,
                                             VPP_API_PORT_TYPE_NORMAL);
+        remove_output_guard();
         remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
         rollback_bd_bvi();
         return SAI_STATUS_FAILURE;
@@ -3711,6 +3760,12 @@ TunnelManager::remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data)
 
     set_sw_interface_l2_bridge_by_index(tunnel_data.sw_if_index, tunnel_data.bd_id,
                                         false, VPP_API_PORT_TYPE_NORMAL);
+    if (tunnel_data.l2_output_drop_table_index != ~0u &&
+        vpp_classify_set_interface_l2_tables_by_index(
+            tunnel_data.sw_if_index, ~0u, ~0u, ~0u, false /* output */) == 0) {
+        vpp_classify_table_delete(tunnel_data.l2_output_drop_table_index);
+    }
+    tunnel_data.l2_output_drop_table_index = ~0u;
     remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
 
     // Delete the BVI + bridge domain.

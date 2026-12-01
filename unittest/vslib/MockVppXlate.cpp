@@ -164,6 +164,18 @@ std::vector<VppCall> VppMock::callsTo(const std::string& api, const std::string&
     return matching;
 }
 
+uint32_t VppMock::vxlanDecapLookup(const std::string& local, const std::string& remote, uint32_t vni) const
+{
+    SWSS_LOG_ENTER();
+    const std::string suffix = "|" + std::to_string(vni);
+    auto it = vxlanTunnelKeys.find(local + "|" + remote + suffix);
+    if (it == vxlanTunnelKeys.end())
+    {
+        it = vxlanTunnelKeys.find(local + (local.find(':') != std::string::npos ? "|*" : "|0.0.0.0") + suffix);
+    }
+    return it != vxlanTunnelKeys.end() ? it->second : ~0u;
+}
+
 const std::vector<vpp_pbh_rule_t>& VppMock::lastPbhRules() const
 {
     SWSS_LOG_ENTER();
