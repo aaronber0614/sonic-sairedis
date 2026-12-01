@@ -1645,9 +1645,15 @@ sai_status_t SwitchVpp::create_dispatch(
 {
     SWSS_LOG_ENTER();
 
+    std::vector<sai_attribute_t> bridgePortAttrs;
+
     if (object_type == SAI_OBJECT_TYPE_BRIDGE_PORT)
     {
         CHECK_STATUS(validateBridgePortProtection(attr_count, attr_list));
+
+        bridgePortAttrs = withEquivalentProtectionControl(attr_count, attr_list);
+        attr_count = static_cast<uint32_t>(bridgePortAttrs.size());
+        attr_list = bridgePortAttrs.data();
 
         auto group = sai_metadata_get_attr_by_id(
                 SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID, attr_count, attr_list);
