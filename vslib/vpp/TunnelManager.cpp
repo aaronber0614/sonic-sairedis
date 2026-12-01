@@ -598,6 +598,14 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
         return SAI_STATUS_SUCCESS;
     }
 
+    // Recreating the tunnel would take it out of the VLAN that bridges it
+    if (m_l2_tunnel_map.count(entry.key) != 0) {
+        SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is also an L2 tunnel; "
+                       "cannot recreate it with decap_any=%d",
+                       entry.tunnel_data.sw_if_index, entry.req.vni, decap_any);
+        return SAI_STATUS_FAILURE;
+    }
+
     const uint32_t old_sw_if_index = entry.tunnel_data.sw_if_index;
     const bool old_decap_any = entry.req.decap_any;
 
@@ -730,6 +738,15 @@ TunnelManager::install_nexthop_vxlan_decap_for_vni(
                 entry.tunnel_data = shared_it->second.tunnel_data;
                 entry.has_decap = true;
                 shared_it->second.decap_owners.insert(nh_pair.first);
+                continue;
+            }
+
+            // A tunnel in a VLAN's bridge domain cannot decap into a VRF too
+            if (m_l2_tunnel_map.count(entry.key) != 0) {
+                SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is an L2 tunnel; "
+                               "not adding decap into the VRF for next hop %s",
+                               entry.tunnel_data.sw_if_index, vni,
+                               nh_obj->get_id().c_str());
                 continue;
             }
 
@@ -951,6 +968,12 @@ TunnelManager::acquire_shared_vxlan_encap(
     bool created_decap = false;
     TunnelVPPData decap_data = shared.tunnel_data;
     if (vrf && shared.decap_owners.empty()) {
+        if (m_l2_tunnel_map.count(key) != 0) {
+            SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is an L2 tunnel; "
+                           "it cannot decapsulate into a VRF",
+                           shared.tunnel_data.sw_if_index, req.vni);
+            return SAI_STATUS_FAILURE;
+        }
         decap_data.ip_vrf = vrf;
         if (create_vpp_vxlan_decap(decap_data) != SAI_STATUS_SUCCESS) {
             return SAI_STATUS_FAILURE;
@@ -1024,8 +1047,14 @@ TunnelManager::release_shared_vxlan_encap(
             return SAI_STATUS_FAILURE;
         }
         const auto active_mac = shared.encap_owners.back().second;
-        if (remove_vpp_vxlan_encap(shared.req, shared.tunnel_data, false,
-                                   active_mac.data()) != SAI_STATUS_SUCCESS) {
+        // An L2 tunnel in a VLAN still uses the VPP tunnel and deletes it when it goes
+        const bool l2_keeps_tunnel = m_l2_tunnel_map.count(entry.key) != 0;
+        const sai_status_t status = l2_keeps_tunnel
+            ? set_vpp_vxlan_encap_neighbor(shared.req, shared.tunnel_data.sw_if_index,
+                                           active_mac, false)
+            : remove_vpp_vxlan_encap(shared.req, shared.tunnel_data, false,
+                                     active_mac.data());
+        if (status != SAI_STATUS_SUCCESS) {
             if (last_decap && create_vpp_vxlan_decap(shared.tunnel_data) != SAI_STATUS_SUCCESS) {
                 SWSS_LOG_ERROR("Failed to restore decap of VXLAN tunnel sw_if %u VNI %u",
                                shared.tunnel_data.sw_if_index, shared.req.vni);
@@ -1282,6 +1311,12 @@ TunnelManager::acquire_protection_vxlan_tunnel(
                 return SAI_STATUS_FAILURE;
             }
             if (shared.decap_owners.empty()) {
+                if (m_l2_tunnel_map.count(key) != 0) {
+                    SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is an L2 tunnel; "
+                                   "it cannot be a protection path into a VRF",
+                                   shared.tunnel_data.sw_if_index, vni);
+                    return SAI_STATUS_FAILURE;
+                }
                 TunnelVPPData decap_data = shared.tunnel_data;
                 decap_data.ip_vrf = vrf;
                 if (create_vpp_vxlan_decap(decap_data) != SAI_STATUS_SUCCESS) {
@@ -2260,7 +2295,34 @@ TunnelManager::create_l2_vxlan_tunnel_for_vni(
     vpp_ip_addr_t_to_string(&req.src_address, src_str, sizeof(src_str));
     vpp_ip_addr_t_to_string(&req.dst_address, dst_str, sizeof(dst_str));
 
-    if (create_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS) {
+    /*
+     * VPP has one tunnel per (local VTEP, remote VTEP, VNI), and an L3 next
+     * hop may hold it already: when an L3VNI loses its VRF, orchagent maps
+     * the VNI back to its VLAN while routes through it are still installed.
+     * On an ASIC the VLAN map and the tunnel next hop are separate objects,
+     * so the L2 tunnel shares the VPP one, and whichever goes last deletes
+     * it. The tunnel joins the VLAN's bridge domain, so the L3 side must not
+     * be decapsulating into a VRF, which takes a bridge domain of its own.
+     */
+    auto shared_it = m_shared_encap_tunnels.find(key);
+    const bool shares_l3 = shared_it != m_shared_encap_tunnels.end();
+    if (shares_l3) {
+        const SharedVxlanEncapTunnel& shared = shared_it->second;
+        if (tunnel_term_oid != SAI_NULL_OBJECT_ID ||
+            !shared.decap_owners.empty() || shared.req.decap_any) {
+            SWSS_LOG_ERROR("VXLAN tunnel src=%s dst=%s VNI=%u (sw_if %u) is an L3 "
+                           "tunnel that %s; it cannot also be an L2 tunnel in VLAN %u",
+                           src_str, dst_str, vni, shared.tunnel_data.sw_if_index,
+                           tunnel_term_oid != SAI_NULL_OBJECT_ID
+                               ? "a static termination cannot share"
+                               : "decapsulates into a VRF",
+                           vlan_id);
+            return SAI_STATUS_NOT_SUPPORTED;
+        }
+        tunnel_data.sw_if_index = shared.tunnel_data.sw_if_index;
+        SWSS_LOG_NOTICE("L2 VXLAN tunnel src=%s dst=%s VNI=%u shares L3 tunnel sw_if %u",
+                        src_str, dst_str, vni, tunnel_data.sw_if_index);
+    } else if (create_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS) {
         SWSS_LOG_ERROR("Failed to create VPP VXLAN tunnel src=%s dst=%s VNI=%u", src_str, dst_str, vni);
         return SAI_STATUS_FAILURE;
     }
@@ -2308,7 +2370,9 @@ TunnelManager::create_l2_vxlan_tunnel_for_vni(
                 vpp_classify_table_delete(tunnel_data.l2_output_drop_table_index);
             }
         }
-        remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
+        if (!shares_l3) {
+            remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
+        }
         return SAI_STATUS_FAILURE;
     }
 
@@ -2395,6 +2459,15 @@ TunnelManager::remove_l2_vxlan_tunnel(
         SWSS_LOG_ERROR("Failed to unbind L2 VXLAN output guard for VNI=%u; "
                        "leaving the tunnel outside the bridge", vni);
         return SAI_STATUS_FAILURE;
+    }
+
+    // An L3 next hop still sends through the VPP tunnel, and deletes it
+    if (m_shared_encap_tunnels.count(it->first) != 0) {
+        SWSS_LOG_NOTICE("Removed L2 VXLAN tunnel VNI=%u from VLAN=%u; "
+                        "an L3 next hop keeps sw_if=%u", vni,
+                        tunnel_data.vlan_id, tunnel_data.sw_if_index);
+        m_l2_tunnel_map.erase(it);
+        return SAI_STATUS_SUCCESS;
     }
 
     vpp_vxlan_tunnel_t req;

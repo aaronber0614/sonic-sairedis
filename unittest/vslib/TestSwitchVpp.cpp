@@ -4644,6 +4644,88 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
             return status;
         }
 
+        // orchagent's P2P tunnel to an EVPN remote VTEP, and the entry that
+        // maps vni to vlan on it
+        sai_status_t mapL2Vni(
+                const char *vtep,
+                uint32_t vni,
+                uint16_t vlan,
+                sai_object_id_t& entry)
+        {
+            SWSS_LOG_ENTER();
+
+            sai_object_id_t vlanMap = createMap(SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID);
+            sai_object_id_t tunnel = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL, m_switchId);
+            sai_attribute_t tattrs[4];
+
+            tattrs[0].id = SAI_TUNNEL_ATTR_TYPE;
+            tattrs[0].value.s32 = SAI_TUNNEL_TYPE_VXLAN;
+            tattrs[1].id = SAI_TUNNEL_ATTR_ENCAP_SRC_IP;
+            tattrs[1].value.ipaddr = ipv4("10.0.0.1");
+            tattrs[2].id = SAI_TUNNEL_ATTR_ENCAP_DST_IP;
+            tattrs[2].value.ipaddr = ipv4(vtep);
+            tattrs[3].id = SAI_TUNNEL_ATTR_DECAP_MAPPERS;
+            tattrs[3].value.objlist.count = 1;
+            tattrs[3].value.objlist.list = &vlanMap;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->create(SAI_OBJECT_TYPE_TUNNEL, sai_serialize_object_id(tunnel), m_switchId, 4, tattrs));
+
+            entry = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, m_switchId);
+
+            sai_attribute_t eattrs[4];
+
+            eattrs[0].id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE;
+            eattrs[0].value.s32 = SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID;
+            eattrs[1].id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP;
+            eattrs[1].value.oid = vlanMap;
+            eattrs[2].id = SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_KEY;
+            eattrs[2].value.u32 = vni;
+            eattrs[3].id = SAI_TUNNEL_MAP_ENTRY_ATTR_VLAN_ID_VALUE;
+            eattrs[3].value.u16 = vlan;
+
+            return m_sw->create(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry), m_switchId, 4, eattrs);
+        }
+
+        /*
+         * What orchagent leaves when it takes the VRF off an L3VNI that
+         * routes still use: it removes both map entries of the VNI, and a
+         * next hop through the P2MP VTEP keeps a tunnel that no longer
+         * decapsulates. Returns that tunnel, by modelVxlanTunnelKeys.
+         */
+        uint32_t nexthopOfUnmappedL3Vni(
+                uint32_t vni,
+                const uint8_t *remoteRouterMac,
+                sai_object_id_t& nh)
+        {
+            SWSS_LOG_ENTER();
+
+            sai_object_id_t encapEntry = createEncapMapEntry(m_vrB, vni);
+            sai_object_id_t decapEntry = SAI_NULL_OBJECT_ID;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, vni, &decapEntry));
+            EXPECT_EQ(SAI_STATUS_SUCCESS, createNexthop(vni, nh, remoteRouterMac));
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(decapEntry)));
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(encapEntry)));
+
+            uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
+
+            EXPECT_NE(~0u, tunnel);
+            EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+            return tunnel;
+        }
+
+        // the bridge attaches and detaches of an interface: id the BD, sub_id the SHG
+        std::vector<VppCall> bridgingOf(
+                uint32_t sw_if_index)
+        {
+            SWSS_LOG_ENTER();
+
+            return vppCallsTo("set_sw_interface_l2_bridge_shg_by_index", std::to_string(sw_if_index));
+        }
+
         static constexpr uint8_t SWITCH_MAC[6] = { 0x22, 0xfd, 0xe1, 0x99, 0x49, 0x9e };
 
         sai_object_id_t m_vrA = SAI_NULL_OBJECT_ID;
@@ -5038,6 +5120,190 @@ TEST_F(SwitchVppTunnelNexthop, RemovingDecapTermKeepsADecapAnyNexthopTunnelOfIts
     EXPECT_EQ(1u, vppMock().vxlanTunnels.count(nhTunnel));
     EXPECT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.2", 2000));
     EXPECT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 2000));
+}
+
+/*
+ * VPP has one tunnel per (local VTEP, remote VTEP, VNI). When orchagent
+ * takes the VRF off an L3VNI that routes still use, and maps the VNI back to
+ * its VLAN, the VLAN's tunnel to the remote VTEP is the one the route next
+ * hop has already. It joins the VLAN, and stays until both have gone.
+ */
+TEST_F(SwitchVppTunnelNexthop, L2VniSharesTheTunnelOfAnL3NexthopUntilBothHaveGone)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t nh;
+    uint32_t tunnel = nexthopOfUnmappedL3Vni(4000, REMOTE_ROUTER_MAC, nh);
+
+    vppMock().calls.clear();
+    vppMock().deletedVxlanTunnels.clear();
+
+    sai_object_id_t l2Entry;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, mapL2Vni("10.0.0.2", 4000, 300, l2Entry));
+    EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
+
+    auto bridging = bridgingOf(tunnel);
+
+    ASSERT_EQ(1u, bridging.size());
+    EXPECT_EQ(300u, bridging[0].id);
+    EXPECT_EQ(1u, bridging[0].sub_id);
+    EXPECT_TRUE(bridging[0].flag);
+
+    vppMock().calls.clear();
+
+    // the next hop takes only its inner destination MAC away
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
+    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+    EXPECT_TRUE(bridgingOf(tunnel).empty());
+
+    auto nbrs = vppCallsTo("ip4_nbr_add_del");
+
+    ASSERT_EQ(1u, nbrs.size());
+    EXPECT_EQ(tunnel, nbrs[0].sub_id);
+    EXPECT_FALSE(nbrs[0].flag);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(l2Entry)));
+    EXPECT_EQ(std::vector<uint32_t>{tunnel}, vppMock().deletedVxlanTunnels);
+    EXPECT_EQ(0u, vppMock().vxlanTunnels.count(tunnel));
+}
+
+TEST_F(SwitchVppTunnelNexthop, L3NexthopKeepsTheTunnelItSharedWithAnUnmappedL2Vni)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t nh;
+    uint32_t tunnel = nexthopOfUnmappedL3Vni(4000, REMOTE_ROUTER_MAC, nh);
+    sai_object_id_t l2Entry;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, mapL2Vni("10.0.0.2", 4000, 300, l2Entry));
+
+    vppMock().calls.clear();
+    vppMock().deletedVxlanTunnels.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(l2Entry)));
+    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+
+    auto bridging = bridgingOf(tunnel);
+
+    ASSERT_EQ(1u, bridging.size());
+    EXPECT_EQ(300u, bridging[0].id);
+    EXPECT_FALSE(bridging[0].flag);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
+    EXPECT_EQ(std::vector<uint32_t>{tunnel}, vppMock().deletedVxlanTunnels);
+}
+
+/*
+ * A tunnel is in one bridge domain at most, and decapsulating into a VRF
+ * takes one: an L3VNI tunnel that does that cannot carry a VLAN as well.
+ */
+TEST_F(SwitchVppTunnelNexthop, L2VniCannotShareTheTunnelOfAnL3NexthopThatDecapsulates)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t nh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+
+    uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
+
+    ASSERT_NE(~0u, tunnel);
+
+    vppMock().calls.clear();
+    vppMock().deletedVxlanTunnels.clear();
+
+    sai_object_id_t l2Entry;
+
+    EXPECT_EQ(SAI_STATUS_NOT_SUPPORTED, mapL2Vni("10.0.0.2", 2000, 300, l2Entry));
+    EXPECT_TRUE(bridgingOf(tunnel).empty());
+    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+}
+
+// Nor can a VRF map arriving later take a tunnel out of its VLAN
+TEST_F(SwitchVppTunnelNexthop, VrfMapLeavesATunnelSharedWithAnL2VniInItsVlan)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t nh;
+    uint32_t tunnel = nexthopOfUnmappedL3Vni(4000, REMOTE_ROUTER_MAC, nh);
+    sai_object_id_t l2Entry;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, mapL2Vni("10.0.0.2", 4000, 300, l2Entry));
+
+    vppMock().calls.clear();
+    vppMock().deletedVxlanTunnels.clear();
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 4000));
+    EXPECT_EQ(0, std::count(vppMock().deletedVxlanTunnels.begin(),
+                            vppMock().deletedVxlanTunnels.end(), tunnel));
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_TRUE(bridgingOf(tunnel).empty());
+}
+
+// Nor can a next hop that decapsulates into the VRF of the VNI
+TEST_F(SwitchVppTunnelNexthop, VrfNexthopCannotTakeATunnelSharedWithAnL2Vni)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t nh;
+    uint32_t tunnel = nexthopOfUnmappedL3Vni(4000, REMOTE_ROUTER_MAC, nh);
+    sai_object_id_t l2Entry;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, mapL2Vni("10.0.0.2", 4000, 300, l2Entry));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 4000));
+
+    vppMock().calls.clear();
+    vppMock().deletedVxlanTunnels.clear();
+
+    // through the P2MP VTEP it would decapsulate from any source, which the
+    // tunnel was not created to do
+    sai_object_id_t nh2;
+
+    EXPECT_EQ(SAI_STATUS_NOT_SUPPORTED, createNexthop(4000, nh2, REMOTE_ROUTER_MAC));
+
+    // through a P2P tunnel to the VTEP it would take the tunnel out of its VLAN
+    auto p2p = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL, m_switchId);
+    sai_attribute_t tattrs[6];
+
+    tattrs[0].id = SAI_TUNNEL_ATTR_TYPE;
+    tattrs[0].value.s32 = SAI_TUNNEL_TYPE_VXLAN;
+    tattrs[1].id = SAI_TUNNEL_ATTR_ENCAP_SRC_IP;
+    tattrs[1].value.ipaddr = ipv4("10.0.0.1");
+    tattrs[2].id = SAI_TUNNEL_ATTR_PEER_MODE;
+    tattrs[2].value.s32 = SAI_TUNNEL_PEER_MODE_P2P;
+    tattrs[3].id = SAI_TUNNEL_ATTR_ENCAP_DST_IP;
+    tattrs[3].value.ipaddr = ipv4("10.0.0.2");
+    tattrs[4].id = SAI_TUNNEL_ATTR_ENCAP_MAPPERS;
+    tattrs[4].value.objlist.count = 1;
+    tattrs[4].value.objlist.list = &m_encapMap;
+    tattrs[5].id = SAI_TUNNEL_ATTR_DECAP_MAPPERS;
+    tattrs[5].value.objlist.count = 1;
+    tattrs[5].value.objlist.list = &m_decapMap;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->create_internal(SAI_OBJECT_TYPE_TUNNEL, sai_serialize_object_id(p2p), m_switchId, 6, tattrs));
+
+    auto nh3 = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_NEXT_HOP, m_switchId);
+    sai_attribute_t attrs[4];
+
+    attrs[0].id = SAI_NEXT_HOP_ATTR_TYPE;
+    attrs[0].value.s32 = SAI_NEXT_HOP_TYPE_TUNNEL_ENCAP;
+    attrs[1].id = SAI_NEXT_HOP_ATTR_IP;
+    attrs[1].value.ipaddr = ipv4("10.0.0.2");
+    attrs[2].id = SAI_NEXT_HOP_ATTR_TUNNEL_ID;
+    attrs[2].value.oid = p2p;
+    attrs[3].id = SAI_NEXT_HOP_ATTR_TUNNEL_VNI;
+    attrs[3].value.u32 = 4000;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE,
+            m_sw->create(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh3), m_switchId, 4, attrs));
+
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_TRUE(bridgingOf(tunnel).empty());
+    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
 }
 
 TEST_F(SwitchVppTunnelNexthop, LateTunnelMapEntryRebindsDirectAndEcmpRoutesToRecreatedTunnel)
@@ -6489,6 +6755,37 @@ TEST_F(SwitchVppBridgePortProtectionVpp, TunnelIsSharedWithRouteNexthops)
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
     EXPECT_FALSE(tunnelUp("10.0.0.2"));
+}
+
+/*
+ * A protection path decapsulates into its VRF, so it cannot take a tunnel
+ * that an L2VNI shares in its VLAN.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionCannotTakeATunnelSharedWithAnL2Vni)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t nh;
+    uint32_t tunnel = nexthopOfUnmappedL3Vni(4000, REMOTE_ROUTER_MAC, nh);
+    sai_object_id_t l2Entry;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, mapL2Vni("10.0.0.2", 4000, 300, l2Entry));
+
+    auto vr = createVr();
+
+    createEncapMapEntry(vr, 4000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(vr, 4000));
+
+    vppMock().calls.clear();
+    vppMock().deletedVxlanTunnels.clear();
+
+    TunnelManager::ProtectionTunnel out;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->m_tunnel_mgr.acquire_protection_vxlan_tunnel(
+                createProtectionNexthop("10.0.0.2"), vr, out));
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    EXPECT_TRUE(bridgingOf(tunnel).empty());
+    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
 }
 
 /*
