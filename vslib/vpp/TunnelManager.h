@@ -59,8 +59,9 @@ namespace saivs
         sai_object_id_t tunnel_map_entry_oid = SAI_NULL_OBJECT_ID;
         uint32_t l2_output_drop_table_index = ~0u;
         uint8_t l2_shg = 0;   // split horizon group in the VLAN's bridge domain
-        // UDP port a decap term's tunnel was created with. VPP keys tunnels
-        // on it, and SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT can change it since.
+        // UDP port the VPP tunnel of a decap term or an L2 tunnel has. VPP
+        // keys tunnels on it, and SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT can
+        // change it since.
         u_int16_t vxlan_port = 0;
     };
 
@@ -484,6 +485,12 @@ namespace saivs
 
         std::map<L2TunnelKey, L2Tunnel> m_l2_tunnel_map;
 
+        // Whether a VXLAN tunnel of an L3 next hop or an L2VNI goes to dst_ip
+        // with vni, from any local address
+        bool has_vxlan_tunnel_to(
+            _In_ const sai_ip_address_t& dst_ip,
+            _In_ uint32_t vni) const;
+
         // Drop one SAI tunnel's use of an L2 tunnel, and remove the VPP
         // tunnel once no SAI tunnel uses it.
         sai_status_t release_l2_vxlan_tunnel(
@@ -507,8 +514,9 @@ namespace saivs
         // Install decap for one VTEP/VNI: a BD/BVI bound to the mapper VRF
         // and a source-independent VXLAN tunnel. Non-local VTEPs also need a
         // VRF0 local-receive route; local interface addresses already have one.
-        // SAI_STATUS_ITEM_ALREADY_EXISTS when VPP already has a tunnel with
-        // the key of the term's placeholder: its ID then stays out of use.
+        // SAI_STATUS_ITEM_ALREADY_EXISTS when a next hop or an L2VNI has a
+        // tunnel to the term's placeholder, or VPP has another tunnel with
+        // its key: the placeholder's ID then stays out of use.
         sai_status_t create_vxlan_decap_term(
                         _In_  const sai_ip_address_t& vtep_ip,
                         _In_  uint32_t vni,
