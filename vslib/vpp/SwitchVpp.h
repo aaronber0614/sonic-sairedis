@@ -2462,6 +2462,10 @@ namespace saivs
                 // tunnel references taken for the members
                 std::vector<std::pair<sai_object_id_t, TunnelManager::L2TunnelKey>> held;
 
+                // VRF whose L3VNI the members carry; null when VPP may hold
+                // members of another VRF as well
+                sai_object_id_t vr = SAI_NULL_OBJECT_ID;
+
                 // false once a VPP call failed: VPP may have applied it without
                 // replying, so the next sync pushes even an unchanged entry
                 bool synced = true;

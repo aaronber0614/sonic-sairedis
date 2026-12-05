@@ -143,6 +143,12 @@ sai_object_id_t SwitchVpp::bridgePortProtectionVrf(
 
     if (get(SAI_OBJECT_TYPE_SWITCH, m_switch_id, 1, &attr) != SAI_STATUS_SUCCESS)
     {
+        SWSS_LOG_ERROR("bridge port %s: failed to get the default virtual router",
+                sai_serialize_object_id(bridgePortId).c_str());
+
+        // a routed VLAN beside one with no SVI can't be told to share its VRF
+        several = several || vr != SAI_NULL_OBJECT_ID;
+
         return vr;
     }
 
@@ -211,6 +217,8 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
 
     sai_object_id_t vr = bridgePortProtectionVrf(bridgePortId, severalVrfs);
 
+    next.vr = vr;
+
     auto push = [&sid](const BridgePortProtection& entry) {
         SWSS_LOG_ENTER();
 
@@ -243,9 +251,12 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
     // the next sync pushes it even if unchanged. A caller that puts SAI back
     // syncs again to push what it put back. A forced sync is the one that
     // turns the node back on after a bridge domain change, so it pushes what
-    // VPP has again. With the port's VLANs in several VRFs, the members of
-    // the entry kept would carry the other VRFs' frames, so it goes without
-    // them, as the entry refused would have.
+    // VPP has again. With the port's VLANs in several VRFs, or in another VRF
+    // than the members of the entry kept carry, those members would carry
+    // frames into the wrong VRF, so it goes without them, as the entry
+    // refused would have, keeping them if VPP refuses that too; an entry out
+    // of step may leave VPP with members it doesn't list, so it goes too. Once
+    // VPP takes it, the tunnels of an entry that was in step go as well.
     auto fail = [&](sai_status_t status) {
         SWSS_LOG_ENTER();
 
@@ -253,16 +264,36 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
 
         if (cur != m_bp_protection.end())
         {
-            bool strip = severalVrfs && !cur->second.members.empty();
+            bool wasSynced = cur->second.synced;
+
+            bool otherVrf = severalVrfs || cur->second.vr == SAI_NULL_OBJECT_ID || cur->second.vr != vr;
+
+            bool strip = otherVrf && (!cur->second.members.empty() || !wasSynced);
+
+            decltype(cur->second.members) stripped;
 
             if (strip)
             {
-                cur->second.members.clear();
+                stripped.swap(cur->second.members);
             }
 
             if (force || strip)
             {
                 cur->second.synced = push(cur->second) == 0;
+            }
+
+            if (strip && !cur->second.synced)
+            {
+                // VPP may still hold them
+                cur->second.members.swap(stripped);
+            }
+
+            if (strip && wasSynced && cur->second.synced)
+            {
+                // VPP no longer uses the tunnels of the members stripped
+                releaseBridgePortProtectionTunnels(cur->second.held);
+
+                cur->second.held.clear();
             }
 
             if (pushed && cur->second.sw_if_index != next.sw_if_index)
@@ -287,6 +318,12 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
             if (vppMayHoldNext)
             {
                 cur->second.synced = false;
+
+                if (!next.members.empty() && next.vr != cur->second.vr)
+                {
+                    cur->second.vr = SAI_NULL_OBJECT_ID;
+                }
+
                 cur->second.held.insert(cur->second.held.end(), next.held.begin(), next.held.end());
             }
             else
@@ -303,6 +340,7 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
             placeholder.sw_if_index = next.sw_if_index;
             placeholder.src_mac = next.src_mac;
             placeholder.held = std::move(next.held);
+            placeholder.vr = next.vr;
             placeholder.synced = false;
 
             m_bp_protection.emplace(bridgePortId, std::move(placeholder));
