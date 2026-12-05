@@ -3939,9 +3939,12 @@ TunnelManager::vxlan_secondary_vtep_local_receive(
  *    first, owns the wildcard key and VPP rejects the term as a duplicate;
  *  - created after the term, it overwrites that key, and deleting the term
  *    then looks the key up and deletes the next-hop tunnel instead.
- * 240.0.0.1 is reserved (class E), so no real VTEP uses it, and it is not
- * multicast. SONiC starts VPP with "no-class-e-drop", so the FIB does not drop
- * it: create_vxlan_decap_term binds an L2 output drop table to the term so it
+ * The IPv4 dst is the term's bridge domain ID in 240.0.0.0/8, which is
+ * reserved (class E), so no real VTEP uses it, and not multicast. As for IPv6,
+ * a tunnel VPP still has from a term that failed, or that went while VPP
+ * refused the delete, then doesn't keep the VTEP's next term for the VNI out.
+ * SONiC starts VPP with "no-class-e-drop", so the FIB does not drop it:
+ * create_vxlan_decap_term binds an L2 output drop table to the term so it
  * never sends anything.
  *
  * The dst is never used for forwarding - decap matches the source-independent
@@ -3962,7 +3965,7 @@ vxlan_decap_term_set_dst(_In_ const vpp_ip_addr_t& src, _In_ uint32_t bd_id, _Ou
         memcpy(d + 12, &id, sizeof(id));
     } else {
         dst.sa_family = AF_INET;
-        dst.addr.ip4.sin_addr.s_addr = htonl(0xF0000001);   /* 240.0.0.1 */
+        dst.addr.ip4.sin_addr.s_addr = htonl(0xF0000000u | (bd_id & 0x00FFFFFFu)); /* 240.0.0.0/8 */
     }
 }
 
@@ -4028,8 +4031,8 @@ TunnelManager::create_vxlan_decap_term(
     // Rollback the BD/BVI state allocated so far. Used on any setup failure
     // before the decap tunnel is created (mirrors the checked ladder below).
     // The bridge domain is deleted only once the BVI join may have created it.
-    // The ID names the term's IPv6 tunnel too, so it stays out of use while
-    // VPP may still have that tunnel.
+    // The ID names the term's tunnel too, so it stays out of use while VPP
+    // may still have that tunnel.
     bool bridge_created = false;
     bool tunnel_kept = false;
     auto rollback_bd_bvi = [&]() {
@@ -4122,8 +4125,10 @@ TunnelManager::create_vxlan_decap_term(
 
     if (create_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS) {
         SWSS_LOG_ERROR("VXLAN decap term: failed to create tunnel for VNI %u", vni);
-        // VPP may have created the tunnel if only the reply was lost
-        tunnel_kept = true;
+        // VPP may have created the tunnel if only the reply was lost, so it is
+        // deleted by its key, which names the ID: the ID stays out of use if
+        // VPP refuses
+        tunnel_kept = remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS;
         rollback_bd_bvi();
         return SAI_STATUS_FAILURE;
     }
@@ -4221,8 +4226,8 @@ TunnelManager::remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data)
         vpp_classify_table_delete(tunnel_data.l2_output_drop_table_index);
     }
     tunnel_data.l2_output_drop_table_index = ~0u;
-    // the ID names the tunnel's IPv6 placeholder, so it stays out of use
-    // while VPP may still have the tunnel
+    // the ID names the tunnel's placeholder, so it stays out of use while
+    // VPP may still have the tunnel
     bool gone = remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) == SAI_STATUS_SUCCESS;
 
     // Delete the BVI + bridge domain.

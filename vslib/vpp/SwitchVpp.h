@@ -2427,8 +2427,10 @@ namespace saivs
             sai_object_id_t bridgePortProtectionVrf(
                     _In_ sai_object_id_t bridgePortId);
 
-            // VPP has the sonic-ext l2-protection API, and the feature is on
-            bool bridgePortProtectionSupported();
+            // Whether VPP has the sonic-ext l2-protection API with the feature
+            // on; fails if the feature query does
+            sai_status_t bridgePortProtectionSupported(
+                    _Out_ bool& supported);
 
             /*
              * Release tunnel references. A reference whose release fails in VPP

@@ -4113,7 +4113,11 @@ sai_status_t SwitchVpp::queryNextHopGroupTypeCapability(
     // assignment of ordered ECMP, and IpRouteNexthopGroupEntry rejects the
     // other types. A bridge-port protection group is offered when VPP has the
     // sonic-ext l2-protection node that carries it.
-    uint32_t count = bridgePortProtectionSupported() ? 2 : 1;
+    bool supported = false;
+
+    CHECK_STATUS(bridgePortProtectionSupported(supported));
+
+    uint32_t count = supported ? 2 : 1;
 
     if (enum_values_capability->count < count)
     {

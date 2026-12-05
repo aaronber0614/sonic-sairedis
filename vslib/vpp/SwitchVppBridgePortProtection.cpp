@@ -173,7 +173,16 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
         return SAI_STATUS_NOT_SUPPORTED;
     }
 
-    if (!bridgePortProtectionSupported())
+    bool supported = false;
+
+    if (bridgePortProtectionSupported(supported) != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("bridge port %s: the sonic-ext l2-protection feature query failed", sid.c_str());
+
+        return SAI_STATUS_FAILURE;
+    }
+
+    if (!supported)
     {
         SWSS_LOG_ERROR("bridge port %s: VPP has no sonic-ext l2-protection node, or it is off",
                 sid.c_str());
@@ -713,11 +722,20 @@ sai_status_t SwitchVpp::setTunnelMacWithProtection(
     return status;
 }
 
-bool SwitchVpp::bridgePortProtectionSupported()
+sai_status_t SwitchVpp::bridgePortProtectionSupported(
+        _Out_ bool& supported)
 {
     SWSS_LOG_ENTER();
 
-    return vpp_sonic_ext_l2_protection_supported() && sonicExtFeatureEnabled("l2-protection");
+    supported = false;
+
+    if (!vpp_sonic_ext_l2_protection_supported())
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    // A failed query is not an answer: the caller fails, and is asked again
+    return sonicExtFeatureEnabled("l2-protection", supported);
 }
 
 void SwitchVpp::releaseBridgePortProtectionTunnels(
