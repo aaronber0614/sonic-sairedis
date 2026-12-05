@@ -1613,8 +1613,14 @@ void SwitchVpp::serviceVxlanKeyRetry()
 
     // Not part of the request, so after its transaction: what failed on a
     // VXLAN tunnel key may now get it. Each part skips what is installed.
-    // A request made inside another leaves it to the outer one.
-    if (!VppTransaction::current().active() && m_tunnel_mgr.take_vxlan_key_retry())
+    // A request made inside another leaves it to the outer one. A retry
+    // that frees a key another waits for goes again, a bounded number of
+    // times; what is left waits for the next request.
+    if (VppTransaction::current().active())
+    {
+        return;
+    }
+    for (int pass = 0; pass < 4 && m_tunnel_mgr.take_vxlan_key_retry(); pass++)
     {
         m_tunnel_mgr.retry_vxlan_decaps();
         resyncBridgePortProtections();

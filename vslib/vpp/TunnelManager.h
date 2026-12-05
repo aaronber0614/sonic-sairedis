@@ -137,12 +137,15 @@ namespace saivs
         bool nexthop_has_vxlan_decap(
                 _In_ sai_object_id_t nexthop_oid) const;
 
-        // Whether a VXLAN tunnel went while a tunnel add failed on a key held
-        // here or in VPP, which the tunnel may have held. Clears what it reads.
+        // Whether a VXLAN tunnel with a key a tunnel add failed on went since
+        // the last call. If so, forgets the keys: what still fails on one
+        // when tried again waits for it again. Each call starts a new request
+        // or retry pass for the keys tunnels take.
         bool take_vxlan_key_retry();
 
         // Install the decap terms and the decapsulation of next hops whose
-        // tunnel adds failed on a key. Each is skipped where it is installed.
+        // tunnel adds failed on a key, each decap mapper once. Each is
+        // skipped where it is installed.
         void retry_vxlan_decaps();
 
         /**
@@ -509,15 +512,48 @@ namespace saivs
         // Whether the source-independent decap entry of an IPv6 decap_any
         // tunnel from local would take the key of a tunnel held here to
         // local: VPP adds that entry over the tunnel's, and deleting either
-        // tunnel would then delete the other's. Logs and marks a retry due.
+        // tunnel would then delete the other's. Logs and waits for that key.
         bool decap_any_would_replace_held_key(
             _In_ const vpp_ip_addr_t& local,
             _In_ uint32_t vni,
             _In_ uint16_t port);
 
-        // A tunnel add failed on a key, and a tunnel that held one went
-        bool m_vxlan_key_wanted = false;
-        bool m_vxlan_key_freed = false;
+        // VPP's key of a VXLAN tunnel: the local address (IPv4 only), the
+        // remote, the VNI and the UDP port. The source-independent decap
+        // entry of a decap_any tunnel has the key of a tunnel to its local
+        // address (IPv6) or from it to 0.0.0.0 (IPv4).
+        using VxlanVppKey = std::tuple<std::string, std::string, uint32_t, uint16_t>;
+
+        static VxlanVppKey vxlan_vpp_key(
+            _In_ const vpp_ip_addr_t& local,
+            _In_ const vpp_ip_addr_t& remote,
+            _In_ uint32_t vni,
+            _In_ uint16_t port);
+
+        // The keys a tunnel of req takes: its own and, if decap_any, that of
+        // its source-independent decap entry
+        static std::vector<VxlanVppKey> vxlan_vpp_keys(
+            _In_ const vpp_vxlan_tunnel_t& req);
+
+        // A tunnel add that failed on the key a tunnel of req has waits for it
+        void want_vxlan_key(
+            _In_ const vpp_vxlan_tunnel_t& req);
+
+        // A tunnel took or gave up key. Only a key that a tunnel had before
+        // the request, or the retry pass, makes a retry due when it goes: a
+        // key a failed request or pass takes and gives back frees nothing.
+        void note_vxlan_key_added(
+            _In_ const VxlanVppKey& key);
+        void note_vxlan_key_freed(
+            _In_ const VxlanVppKey& key);
+
+        // The keys tunnel adds failed on, whether a tunnel with one went, and
+        // the keys tunnels took in this request or retry pass. A recreate
+        // keeps its tunnel's key, so its delete and add are not noted.
+        std::set<VxlanVppKey> m_vxlan_keys_wanted;
+        bool m_vxlan_key_retry_due = false;
+        std::set<VxlanVppKey> m_vxlan_keys_added;
+        bool m_vxlan_key_notes_paused = false;
 
         // After a failed add of a tunnel no next hop, L2VNI or term holds,
         // delete the tunnel by its key: VPP may have created it if only the
@@ -568,6 +604,10 @@ namespace saivs
                         _In_ uint32_t vni,
                         _In_ sai_object_id_t tunnel_map_oid,
                         _In_ const SaiObject* map_entry_obj);
+
+        // install_l3_vxlan_decap_terms for each entry of a decap mapper
+        void install_l3_vxlan_decap_terms_of_mapper(
+                        _In_ const SaiDBObject* mapper);
 
         // Tear down one VTEP decap installed by create_vxlan_decap_term.
         sai_status_t remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data);
