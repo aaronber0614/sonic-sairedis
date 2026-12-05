@@ -6,6 +6,7 @@
 
 #include <array>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <initializer_list>
 #include <map>
@@ -311,6 +312,8 @@ struct VppMock
     int l2ProtSetResult = 0;
     int l2ProtDelResult = 0;
     bool l2ProtApplyOnFailure = false;
+    // the next sets, ahead of l2ProtSetResult: each a result and whether VPP applies it
+    std::deque<std::pair<int, bool>> l2ProtSetScript;
     unsigned int l2ProtSetCalls = 0;
     unsigned int l2ProtDelCalls = 0;
     std::map<uint32_t, L2Protection> l2Prot;

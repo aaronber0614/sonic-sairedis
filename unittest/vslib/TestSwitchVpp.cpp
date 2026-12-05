@@ -7408,6 +7408,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, VlanMembershipRepushesProtection)
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
     ASSERT_NE(nullptr, vppEntry());
 
+    ASSERT_NE(nullptr, vppEntry());
     auto before = *vppEntry();
     auto sets = vppMock().l2ProtSetCalls;
 
@@ -7523,8 +7524,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, DefaultVrfAndBridgePortRemove)
 
 /*
  * VPP can apply a push whose reply then times out. The SAI change is refused
- * all the same, so VPP may now hold the path SAI says it left: the next push
- * of that path is made even though it matches the entry kept.
+ * all the same, and the path SAI keeps is pushed back, so VPP ends on it.
+ * While that push fails too, VPP may hold the path SAI says it left: the next
+ * push of the path kept is made even though it matches.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, PushVppAppliedButFailedIsRedone)
 {
@@ -7536,27 +7538,37 @@ TEST_F(SwitchVppBridgePortProtectionVpp, PushVppAppliedButFailedIsRedone)
     ASSERT_NE(nullptr, vppEntry());
     EXPECT_FALSE(vppEntry()->active);
 
-    vppMock().l2ProtSetResult = -99;
-    vppMock().l2ProtApplyOnFailure = true;
+    auto sets = vppMock().l2ProtSetCalls;
+
+    vppMock().l2ProtSetScript = { { -99, true } };
 
     EXPECT_EQ(SAI_STATUS_FAILURE, setSwitchover());
     EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY, state());
+    EXPECT_EQ(sets + 2, vppMock().l2ProtSetCalls);
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_FALSE(vppEntry()->active);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+
+    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, setSwitchover());
+    EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY, state());
+    EXPECT_EQ(sets + 4, vppMock().l2ProtSetCalls);
+    ASSERT_NE(nullptr, vppEntry());
     EXPECT_TRUE(vppEntry()->active);
-
-    vppMock().l2ProtSetResult = 0;
-    vppMock().l2ProtApplyOnFailure = false;
-
-    auto sets = vppMock().l2ProtSetCalls;
+    EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setAdminMode(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY));
-    EXPECT_EQ(sets + 1, vppMock().l2ProtSetCalls);
+    EXPECT_EQ(sets + 5, vppMock().l2ProtSetCalls);
+    ASSERT_NE(nullptr, vppEntry());
     EXPECT_FALSE(vppEntry()->active);
     EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY, state());
 }
 
 /*
- * After a failed push, a resync that finds SAI as it was pushes it again, and
- * one after that, with VPP in step, pushes nothing.
+ * After a failed push, and a failed push back of what SAI kept, a resync that
+ * finds SAI as it was pushes it again, and one after that, with VPP in step,
+ * pushes nothing.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, ResyncRepushesAfterAFailedPush)
 {
@@ -7566,8 +7578,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ResyncRepushesAfterAFailedPush)
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
 
-    vppMock().l2ProtSetResult = -99;
-    vppMock().l2ProtApplyOnFailure = true;
+    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
 
     EXPECT_EQ(SAI_STATUS_FAILURE, setAdminMode(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION));
     EXPECT_EQ(SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY, state());
@@ -7575,18 +7586,128 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ResyncRepushesAfterAFailedPush)
     EXPECT_TRUE(vppEntry()->active);
     EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
 
-    vppMock().l2ProtSetResult = 0;
-    vppMock().l2ProtApplyOnFailure = false;
-
     auto sets = vppMock().l2ProtSetCalls;
 
     EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->resyncBridgePortProtections());
     EXPECT_EQ(sets + 1, vppMock().l2ProtSetCalls);
+    ASSERT_NE(nullptr, vppEntry());
     EXPECT_FALSE(vppEntry()->active);
     EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
 
     EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->resyncBridgePortProtections());
     EXPECT_EQ(sets + 1, vppMock().l2ProtSetCalls);
+}
+
+/*
+ * A group replaced by one whose push fails, though VPP may have applied it,
+ * is pushed back, and the new group's tunnels go. If VPP doesn't take the old
+ * group back either, the new group's tunnels stay, as VPP may still use them,
+ * until a sync puts VPP in step.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, FailedGroupReplacementPushesTheOldGroupBack)
+{
+    auto groupA = createGroup();
+
+    addGroupMember(groupA, createProtectionNexthop("10.0.0.2"));
+
+    auto groupB = createGroup();
+
+    addGroupMember(groupB, createProtectionNexthop("10.0.0.3"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(groupA));
+
+    ASSERT_NE(nullptr, vppEntry());
+    const auto before = vppEntry()->members;
+    auto sets = vppMock().l2ProtSetCalls;
+
+    vppMock().l2ProtSetScript = { { -99, true } };
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(groupB));
+    EXPECT_EQ(groupA, bridgePortAttr(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID).oid);
+    EXPECT_EQ(sets + 2, vppMock().l2ProtSetCalls);
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_EQ(before, vppEntry()->members);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+    EXPECT_FALSE(tunnelUp("10.0.0.3"));
+
+    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(groupB));
+    EXPECT_EQ(sets + 4, vppMock().l2ProtSetCalls);
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(memberTo("10.0.0.3"), vppEntry()->members[0]);
+    EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+    EXPECT_TRUE(tunnelUp("10.0.0.3"));
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->resyncBridgePortProtections());
+    EXPECT_EQ(sets + 5, vppMock().l2ProtSetCalls);
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_EQ(before, vppEntry()->members);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+    EXPECT_FALSE(tunnelUp("10.0.0.3"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+}
+
+/*
+ * A failed push to the port's new VPP interface is deleted there again, as
+ * VPP may have applied it. While that delete fails, its tunnels stay, until
+ * a sync puts VPP in step.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, FailedMoveToAnotherInterfaceDeletesThePush)
+{
+    auto groupA = createGroup();
+
+    addGroupMember(groupA, createProtectionNexthop("10.0.0.2"));
+
+    auto groupB = createGroup();
+
+    addGroupMember(groupB, createProtectionNexthop("10.0.0.3"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(groupA));
+
+    ASSERT_NE(nullptr, vppEntry());
+    const auto before = vppEntry()->members;
+    const uint32_t moved = PORT_SW_IF_INDEX + 100;
+
+    vppMock().swIfIndexByName["bobm1"] = moved;
+    vppMock().l2ProtSetScript = { { -99, true } };
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(groupB));
+    EXPECT_EQ(nullptr, vppEntry(moved));
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_EQ(before, vppEntry()->members);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+    EXPECT_FALSE(tunnelUp("10.0.0.3"));
+
+    // and the push of group A put back doesn't reach VPP
+    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    vppMock().l2ProtDelResult = -99;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(groupB));
+    ASSERT_NE(nullptr, vppEntry(moved));
+    ASSERT_EQ(1u, vppEntry(moved)->members.size());
+    EXPECT_EQ(memberTo("10.0.0.3"), vppEntry(moved)->members[0]);
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_EQ(before, vppEntry()->members);
+    EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
+    EXPECT_TRUE(tunnelUp("10.0.0.3"));
+
+    vppMock().l2ProtDelResult = 0;
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->resyncBridgePortProtections());
+    EXPECT_EQ(nullptr, vppEntry());
+    ASSERT_NE(nullptr, vppEntry(moved));
+    EXPECT_EQ(before, vppEntry(moved)->members);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+    EXPECT_FALSE(tunnelUp("10.0.0.3"));
 }
 
 /*
@@ -7602,6 +7723,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ForcedSyncFailingEarlyRepushes)
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
 
+    ASSERT_NE(nullptr, vppEntry());
     auto before = *vppEntry();
     auto sets = vppMock().l2ProtSetCalls;
 
@@ -7610,6 +7732,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ForcedSyncFailingEarlyRepushes)
     EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->syncBridgePortProtection(m_bp, true));
     EXPECT_EQ(sets + 1, vppMock().l2ProtSetCalls);
     EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+    ASSERT_NE(nullptr, vppEntry());
     EXPECT_EQ(before.members, vppEntry()->members);
     EXPECT_TRUE(tunnelUp("10.0.0.2"));
 
@@ -7624,18 +7747,51 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ForcedSyncFailingEarlyRepushes)
 
     EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->resyncBridgePortProtections());
     EXPECT_EQ(sets + 3, vppMock().l2ProtSetCalls);
+    ASSERT_NE(nullptr, vppEntry());
     EXPECT_EQ(before.members, vppEntry()->members);
     EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
 }
 
 /*
- * A first push that fails leaves an entry with nothing held, as VPP may have
- * applied it; the next sync deletes it from VPP. A bridge port goes even when
+ * A first push that fails, which VPP may have applied, is deleted from VPP as
+ * the group is put back. While that delete fails, an entry holding the
+ * tunnels is kept, for the next sync to delete. A bridge port goes even when
  * VPP has no entry for it, or no node to hold one.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, BridgePortGoesWhateverVppHolds)
 {
     auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    // VPP applied it
+    vppMock().l2ProtSetScript = { { -99, true } };
+
+    auto dels = vppMock().l2ProtDelCalls;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(group));
+    EXPECT_EQ(dels + 1, vppMock().l2ProtDelCalls);
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_EQ(0u, m_sw->m_bp_protection.count(m_bp));
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+
+    // VPP applied it, and the delete fails
+    vppMock().l2ProtSetScript = { { -99, true } };
+    vppMock().l2ProtDelResult = -99;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(group));
+    EXPECT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, m_sw->m_bp_protection.count(m_bp));
+    EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+
+    vppMock().l2ProtDelResult = 0;
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->resyncBridgePortProtections());
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_EQ(0u, m_sw->m_bp_protection.count(m_bp));
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+
     auto port = registerPort("bobm2", "Ethernet8", 8);
     auto bp = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
     auto battrs = bridgePortAttrs(port);
@@ -7648,35 +7804,16 @@ TEST_F(SwitchVppBridgePortProtectionVpp, BridgePortGoesWhateverVppHolds)
     attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
     attr.value.oid = group;
 
-    // VPP applied it
-    vppMock().l2ProtSetResult = -99;
-    vppMock().l2ProtApplyOnFailure = true;
-
-    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), &attr));
-    EXPECT_NE(nullptr, vppEntry(8));
-    ASSERT_EQ(1u, m_sw->m_bp_protection.count(bp));
-    EXPECT_FALSE(m_sw->m_bp_protection.at(bp).synced);
-
-    vppMock().l2ProtSetResult = 0;
-    vppMock().l2ProtApplyOnFailure = false;
-
-    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->resyncBridgePortProtections());
-    EXPECT_EQ(nullptr, vppEntry(8));
-    EXPECT_EQ(0u, m_sw->m_bp_protection.count(bp));
-
     // VPP didn't apply it
     vppMock().l2ProtSetResult = -EIO;
 
     EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), &attr));
     EXPECT_EQ(nullptr, vppEntry(8));
-    ASSERT_EQ(1u, m_sw->m_bp_protection.count(bp));
+    EXPECT_EQ(0u, m_sw->m_bp_protection.count(bp));
 
     vppMock().l2ProtSetResult = 0;
 
-    auto dels = vppMock().l2ProtDelCalls;
-
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp)));
-    EXPECT_EQ(dels + 1, vppMock().l2ProtDelCalls);
     EXPECT_EQ(0u, m_sw->m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT).count(sid(bp)));
     EXPECT_EQ(0u, m_sw->m_bp_protection.count(bp));
 

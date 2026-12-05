@@ -58,6 +58,16 @@ sai_status_t SwitchVpp::setBridgePort(
     if (status != SAI_STATUS_SUCCESS)
     {
         bridgePorts[sid] = saved;
+
+        // VPP may hold the path refused: push the one put back
+        auto entry = m_bp_protection.find(bridgePortId);
+
+        if (entry != m_bp_protection.end() && !entry->second.synced &&
+                syncBridgePortProtection(bridgePortId) != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("bridge port %s: failed to push the protection path put back",
+                    sid.c_str());
+        }
     }
 
     return status;
@@ -204,14 +214,16 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
     // timed out, so after a push it may hold the new entry or the old one
     bool pushed = false;
 
-    // Undo the new references. A forced sync is the one that turns the node
-    // back on after a bridge domain change, so it pushes what VPP has again.
-    // Until a push of the entry kept here succeeds, the next sync pushes it
-    // even if unchanged.
+    // Undo the new references, unless VPP may hold the new entry: then the
+    // entry kept here holds them too, so that no tunnel VPP may use goes, and
+    // the next sync pushes it even if unchanged. A caller that puts SAI back
+    // syncs again to push what it put back. A forced sync is the one that
+    // turns the node back on after a bridge domain change, so it pushes what
+    // VPP has again.
     auto fail = [&](sai_status_t status) {
         SWSS_LOG_ENTER();
 
-        releaseBridgePortProtectionTunnels(next.held);
+        bool vppMayHoldNext = pushed;
 
         if (cur != m_bp_protection.end())
         {
@@ -219,22 +231,52 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
             {
                 cur->second.synced = push(cur->second) == 0;
             }
-            else if (pushed)
+
+            if (pushed && cur->second.sw_if_index != next.sw_if_index)
+            {
+                // on an interface the entry kept doesn't use, so delete it
+                int rc = vpp_sonic_ext_l2_protection_del(next.sw_if_index);
+
+                vppMayHoldNext = rc != 0 && rc != VPP_L2_PROTECTION_NO_SUCH_ENTRY;
+
+                if (vppMayHoldNext)
+                {
+                    SWSS_LOG_ERROR("bridge port %s: failed to delete the protection VPP may hold on sw_if_index %u: %d",
+                            sid.c_str(), next.sw_if_index, rc);
+                }
+            }
+            else if (force && cur->second.synced)
+            {
+                // the push of the entry kept replaced it
+                vppMayHoldNext = false;
+            }
+
+            if (vppMayHoldNext)
             {
                 cur->second.synced = false;
+                cur->second.held.insert(cur->second.held.end(), next.held.begin(), next.held.end());
+            }
+            else
+            {
+                releaseBridgePortProtectionTunnels(next.held);
             }
         }
         else if (pushed)
         {
-            // an entry with nothing held, for the next sync to delete or replace
+            // an entry for the next sync to delete or replace
             BridgePortProtection placeholder;
 
             placeholder.nhg_oid = next.nhg_oid;
             placeholder.sw_if_index = next.sw_if_index;
             placeholder.src_mac = next.src_mac;
+            placeholder.held = std::move(next.held);
             placeholder.synced = false;
 
             m_bp_protection.emplace(bridgePortId, std::move(placeholder));
+        }
+        else
+        {
+            releaseBridgePortProtectionTunnels(next.held);
         }
 
         return status;
