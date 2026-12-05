@@ -244,8 +244,20 @@ TunnelManager::get_tunnel_if(
             }
             return false;
         };
-        if (find_interface()) {
+        // A route removed keeps the call as it was: VPP no longer has the
+        // route through a tunnel that is gone. A route added through it would
+        // be a path with no interface, which VPP resolves through the
+        // underlay, unencapsulated.
+        auto found_status = [&]() -> sai_status_t {
+            if (allow_create && sw_if_index == UINT32_MAX) {
+                SWSS_LOG_ERROR("VXLAN tunnel of next hop %s is gone from VPP",
+                               sai_serialize_object_id(nexthop_oid).c_str());
+                return SAI_STATUS_FAILURE;
+            }
             return SAI_STATUS_SUCCESS;
+        };
+        if (find_interface()) {
+            return found_status();
         }
         // A later VNET can reuse this next hop in a new VRF. Resolve its
         // current mapper on route creation without replacing active profiles.
@@ -261,7 +273,7 @@ TunnelManager::get_tunnel_if(
                 return status;
             }
             if (find_interface()) {
-                return SAI_STATUS_SUCCESS;
+                return found_status();
             }
         }
         SWSS_LOG_ERROR("No mapped VXLAN VNI for next hop %s in VRF %s",
@@ -599,6 +611,14 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
         return SAI_STATUS_SUCCESS;
     }
 
+    // A tunnel that could not be restored before has nothing left in VPP to
+    // recreate, and its key may since be another tunnel's
+    if (entry.tunnel_data.sw_if_index == UINT32_MAX) {
+        SWSS_LOG_ERROR("VXLAN tunnel for VNI %u is gone from VPP; "
+                       "cannot recreate it with decap_any=%d", entry.req.vni, decap_any);
+        return SAI_STATUS_FAILURE;
+    }
+
     // Recreating the tunnel would take it out of the VLAN that bridges it
     if (m_l2_tunnel_map.count(entry.key) != 0) {
         SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is also an L2 tunnel; "
@@ -661,13 +681,31 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
     }
 
     auto shared_it = m_shared_encap_tunnels.find(entry.key);
+    // A tunnel losing decap_any no longer decapsulates. Restored with it, it
+    // would take the source-independent decap entry from another tunnel that
+    // has it and does, as VPP points the entry at the tunnel added last: VPP
+    // is asked once more for the tunnel without, and the tunnel stays out if
+    // that fails too.
+    vpp_vxlan_tunnel_t restore_req = entry.req;
+    restore_req.decap_any = true;
+    const bool restore_takes_entry =
+        old_decap_any && !decap_any && decap_any_entry_shared(restore_req, old_sw_if_index);
     entry.req.decap_any = decap_any;
-    if (create_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
-                               dst_mac.data()) != SAI_STATUS_SUCCESS) {
+    bool created = create_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
+                                          dst_mac.data()) == SAI_STATUS_SUCCESS;
+    if (!created && restore_takes_entry) {
+        SWSS_LOG_WARN("Failed to recreate VXLAN tunnel for VNI %u without decap_any; "
+                      "trying again, as restoring it would take the source-independent "
+                      "decap entry", entry.req.vni);
+        created = create_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
+                                         dst_mac.data()) == SAI_STATUS_SUCCESS;
+    }
+    if (!created) {
         SWSS_LOG_ERROR("Failed to recreate VXLAN tunnel for VNI %u with decap_any=%d",
                        entry.req.vni, decap_any);
         entry.req.decap_any = old_decap_any;
-        const bool restored = create_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
+        const bool restored = !restore_takes_entry &&
+                              create_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
                                                      dst_mac.data()) == SAI_STATUS_SUCCESS;
         resume_notes();
         if (restored) {
@@ -685,17 +723,26 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
             }
             m_switch_db->reattachRoutesForNexthops(detached_routes);
         } else {
+            // The next hops keep their entries, with no tunnel, until they go.
+            // The shared tunnel goes now: VPP no longer has it, and its key,
+            // which for IPv6 has no local address, may become another
+            // tunnel's, which deleting it again would delete.
             for (auto* shared : shared_entries) {
                 shared->req.decap_any = old_decap_any;
                 shared->tunnel_data.sw_if_index = UINT32_MAX;
             }
             if (shared_it != m_shared_encap_tunnels.end()) {
-                shared_it->second.req.decap_any = old_decap_any;
-                shared_it->second.tunnel_data.sw_if_index = UINT32_MAX;
+                m_shared_encap_tunnels.erase(shared_it);
             }
             note_vxlan_keys_freed(entry.req, old_sw_if_index);
-            SWSS_LOG_ERROR("Failed to restore VXLAN tunnel for VNI %u with decap_any=%d",
-                           entry.req.vni, old_decap_any);
+            if (restore_takes_entry) {
+                SWSS_LOG_ERROR("VXLAN tunnel for VNI %u stays out: restored with decap_any, "
+                               "it would take the source-independent decap entry",
+                               entry.req.vni);
+            } else {
+                SWSS_LOG_ERROR("Failed to restore VXLAN tunnel for VNI %u with decap_any=%d",
+                               entry.req.vni, old_decap_any);
+            }
         }
         return SAI_STATUS_FAILURE;
     }
@@ -796,6 +843,12 @@ TunnelManager::attach_nexthop_vxlan_decap(
 
     const uint32_t vni = entry.req.vni;
     const std::string nh_id = sai_serialize_object_id(nexthop_oid);
+
+    if (entry.tunnel_data.sw_if_index == UINT32_MAX) {
+        SWSS_LOG_ERROR("VXLAN tunnel VNI %u of next hop %s is gone from VPP; "
+                       "not adding decap", vni, nh_id.c_str());
+        return;
+    }
 
     auto shared_it = m_shared_encap_tunnels.find(entry.key);
     if (shared_it != m_shared_encap_tunnels.end() &&
@@ -4236,7 +4289,6 @@ TunnelManager::decap_any_entry_shared(
     for (const auto& kv : m_shared_encap_tunnels) {
         const auto& other = kv.second;
         if (other.req.decap_any && other.tunnel_data.sw_if_index != sw_if_index &&
-            other.tunnel_data.sw_if_index != UINT32_MAX &&
             vxlan_decap_any_key(other.req.src_address, other.req.vni, other.req.dst_port) == key) {
             return true;
         }

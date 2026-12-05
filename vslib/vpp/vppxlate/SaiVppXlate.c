@@ -5426,10 +5426,8 @@ int vpp_sonic_ext_trim_global_set(bool is_enable, uint16_t trim_size,
     mp->trim_queue = trim_queue;
 
     S (mp);
-    WR (ret);
-    if (get_index_ptr(context)) {
-        release_index(context);
-    }
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) enable %d size %u queue %u", __func__, ret, is_enable, trim_size, trim_queue); }
     else { SAIVPP_INFO("%s enable %d size %u dscp_mode %u dscp %u tc %u queue %u", __func__, is_enable, trim_size, dscp_mode, dscp_value, tc_value, trim_queue); }
@@ -5460,10 +5458,8 @@ int vpp_sonic_ext_trim_dscp_map_set(const uint8_t dscp_to_queue[64])
     memcpy(mp->dscp_to_queue, dscp_to_queue, 64);
 
     S (mp);
-    WR (ret);
-    if (get_index_ptr(context)) {
-        release_index(context);
-    }
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d)", __func__, ret); }
     else { SAIVPP_INFO("%s ok", __func__); }
@@ -5512,10 +5508,8 @@ int vpp_sonic_ext_trim_queue_set(const char *hwif_name, uint8_t queue,
     mp->capacity_bytes = htobe64(capacity_bytes);
 
     S (mp);
-    WR (ret);
-    if (get_index_ptr(context)) {
-        release_index(context);
-    }
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) hwif %s queue %u eligible %d rate %lu cap %lu", __func__, ret, hwif_name, queue, eligible, (unsigned long)rate_bytes_per_sec, (unsigned long)capacity_bytes); }
     else { SAIVPP_INFO("%s hwif %s queue %u eligible %d rate %lu cap %lu", __func__, hwif_name, queue, eligible, (unsigned long)rate_bytes_per_sec, (unsigned long)capacity_bytes); }
