@@ -4666,11 +4666,13 @@ int vpp_sonic_ext_l2_protection_del(uint32_t sw_if_index)
     S (mp);
     WR (ret);
 
-    ret = vpp_normalize_ret(ret, true, __func__);
+    /* NO_SUCH_ENTRY is returned as is: the caller decides if absent is fine */
     if (ret == VNET_API_ERROR_FEATURE_DISABLED) {
         ret = -ENOTSUP;
     }
-    if (ret) {
+    if (ret == VNET_API_ERROR_NO_SUCH_ENTRY) {
+        SAIVPP_INFO("%s: no entry on sw_if_index %u", __func__, sw_if_index);
+    } else if (ret) {
         SAIVPP_ERROR("%s failed(%d) sw_if_index %u", __func__, ret, sw_if_index);
     } else {
         SAIVPP_INFO("%s sw_if_index %u", __func__, sw_if_index);

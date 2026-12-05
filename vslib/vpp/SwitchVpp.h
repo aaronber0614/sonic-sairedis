@@ -2354,11 +2354,14 @@ namespace saivs
 
             /*
              * Program VPP for the bridge port as SAI holds it: an entry with
-             * the group's tunnels, or no entry without a group. On failure VPP
-             * and the held tunnels are as they were. With force, the entry is
-             * pushed even if unchanged; VPP turns the node off on an interface
-             * that joins or leaves a bridge domain, and a push turns it back
-             * on. A forced sync that fails pushes the entry VPP has again.
+             * the group's tunnels, or no entry without a group. On failure the
+             * held tunnels are as they were. VPP is too, unless it applied a
+             * push it reported as failed, so the entry kept is marked unsynced
+             * (one is kept even for a first push) and pushed again by the next
+             * sync. With force, the entry is pushed even if unchanged; VPP
+             * turns the node off on an interface that joins or leaves a bridge
+             * domain, and a push turns it back on. A forced sync that fails
+             * pushes the entry VPP has again.
              */
             sai_status_t syncBridgePortProtection(
                     _In_ sai_object_id_t bridgePortId,
@@ -2369,11 +2372,45 @@ namespace saivs
 
             /*
              * Resync the bridge ports that have a protection entry, or only
-             * those using group nhgId. A failure is logged, not returned: the
-             * change that triggered the resync has been made already.
+             * those using group nhgId. Every one is synced; a failure is logged
+             * and the first is returned. Most callers ignore it: the change
+             * that triggered the resync has been made already.
              */
-            void resyncBridgePortProtections(
+            sai_status_t resyncBridgePortProtections(
                     _In_ sai_object_id_t nhgId = SAI_NULL_OBJECT_ID);
+
+            // a next hop group of type BRIDGE_PORT
+            bool isBridgePortProtectionGroup(
+                    _In_ sai_object_id_t nhgId);
+
+            /*
+             * INSUFFICIENT_RESOURCES if member memberId would take a
+             * BRIDGE_PORT group past the members a VPP entry can hold
+             */
+            sai_status_t checkBridgePortProtectionGroupSize(
+                    _In_ sai_object_id_t nhgId,
+                    _In_ const std::string& memberId);
+
+            /*
+             * Create a next hop group member. The bridge ports using its group
+             * are resynced, and a member VPP can't take is removed again, so
+             * it can't fail every later sync of the group, such as a
+             * switchover. A member skipped until its VRF has an L3VNI stays.
+             */
+            sai_status_t createNextHopGroupMemberWithProtection(
+                    _In_ const std::string& serializedObjectId,
+                    _In_ sai_object_id_t switch_id,
+                    _In_ uint32_t attr_count,
+                    _In_ const sai_attribute_t *attr_list);
+
+            /*
+             * Change the next hop of a member. In a BRIDGE_PORT group the
+             * bridge ports using the group follow; if they can't, the member
+             * keeps its next hop and the error is returned.
+             */
+            sai_status_t setNextHopGroupMemberWithProtection(
+                    _In_ const std::string& serializedObjectId,
+                    _In_ const sai_attribute_t* attr);
 
             // VRF of the bridge port's traffic: its VLANs' router interface,
             // else the default virtual router
@@ -2405,6 +2442,10 @@ namespace saivs
 
                 // tunnel references taken for the members
                 std::vector<std::pair<sai_object_id_t, TunnelManager::L2TunnelKey>> held;
+
+                // false once a VPP call failed: VPP may have applied it without
+                // replying, so the next sync pushes even an unchanged entry
+                bool synced = true;
             };
 
             std::map<sai_object_id_t, BridgePortProtection> m_bp_protection;

@@ -1142,7 +1142,7 @@ int __wrap_vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
 
     ++vppMock().l2ProtSetCalls;
 
-    if (vppMock().l2ProtSetResult != 0)
+    if (vppMock().l2ProtSetResult != 0 && !vppMock().l2ProtApplyOnFailure)
     {
         return vppMock().l2ProtSetResult;
     }
@@ -1161,7 +1161,7 @@ int __wrap_vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
     }
 
     vppMock().l2Prot[sw_if_index] = entry;
-    return 0;
+    return vppMock().l2ProtSetResult;
 }
 
 int __wrap_vpp_sonic_ext_l2_protection_del(uint32_t sw_if_index)
@@ -1170,13 +1170,17 @@ int __wrap_vpp_sonic_ext_l2_protection_del(uint32_t sw_if_index)
 
     ++vppMock().l2ProtDelCalls;
 
-    if (vppMock().l2ProtDelResult != 0)
+    if (vppMock().l2ProtDelResult != 0 && !vppMock().l2ProtApplyOnFailure)
     {
         return vppMock().l2ProtDelResult;
     }
 
-    vppMock().l2Prot.erase(sw_if_index);
-    return 0;
+    if (vppMock().l2Prot.erase(sw_if_index) == 0)
+    {
+        return -6;
+    }
+
+    return vppMock().l2ProtDelResult;
 }
 
 /*

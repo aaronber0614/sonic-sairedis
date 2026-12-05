@@ -1670,6 +1670,13 @@ sai_status_t SwitchVpp::create_dispatch(
             if (status != SAI_STATUS_SUCCESS)
             {
                 remove_internal(object_type, serializedObjectId);
+
+                // an entry kept for a push VPP may have applied
+                if (removeBridgePortProtection(object_id) != SAI_STATUS_SUCCESS)
+                {
+                    SWSS_LOG_ERROR("bridge port %s: failed to delete the protection a failed create left",
+                            serializedObjectId.c_str());
+                }
             }
 
             return status;
@@ -1784,19 +1791,7 @@ sai_status_t SwitchVpp::create_dispatch(
 
     if (object_type == SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER)
     {
-        sai_status_t status = createNexthopGroupMember(serializedObjectId, switch_id, attr_count, attr_list);
-        if (status == SAI_STATUS_SUCCESS)
-        {
-            m_crmTracker.onNhgMemberCreated();
-
-            auto group = sai_metadata_get_attr_by_id(
-                    SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_GROUP_ID, attr_count, attr_list);
-            if (group != nullptr)
-            {
-                resyncBridgePortProtections(group->value.oid);
-            }
-        }
-        return status;
+        return createNextHopGroupMemberWithProtection(serializedObjectId, switch_id, attr_count, attr_list);
     }
 
     if (object_type == SAI_OBJECT_TYPE_NEIGHBOR_ENTRY)
@@ -2446,9 +2441,13 @@ sai_status_t SwitchVpp::remove_dispatch(
         {
             m_crmTracker.onNhgMemberRemoved();
 
-            if (group_oid != SAI_NULL_OBJECT_ID)
+            // the member is gone from SAI either way; a bridge port VPP
+            // didn't take this for is pushed again by its next sync
+            if (group_oid != SAI_NULL_OBJECT_ID &&
+                    resyncBridgePortProtections(group_oid) != SAI_STATUS_SUCCESS)
             {
-                resyncBridgePortProtections(group_oid);
+                SWSS_LOG_ERROR("next hop group %s: protection resync after removing member %s failed",
+                        sai_serialize_object_id(group_oid).c_str(), serializedObjectId.c_str());
             }
         }
         return status;
@@ -3202,6 +3201,13 @@ sai_status_t SwitchVpp::set_dispatch(
         CHECK_STATUS(set_internal(objectType, serializedObjectId, attr));
         resyncBridgePortProtections();
         return SAI_STATUS_SUCCESS;
+    }
+
+    if (objectType == SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER &&
+        attr != nullptr &&
+        attr->id == SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID)
+    {
+        return setNextHopGroupMemberWithProtection(serializedObjectId, attr);
     }
 
     return set_internal(objectType, serializedObjectId, attr);

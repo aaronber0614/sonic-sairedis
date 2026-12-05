@@ -805,11 +805,14 @@ typedef enum {
      * mode). While active, IP frames the bridge would send out of sw_if_index
      * (a sup interface such as a bond) go instead over one member tunnel per
      * flow, untagged, with inner SMAC src_mac and inner DMAC the member's
-     * dst_mac. set replaces the whole entry; del removes it (absent is fine).
-     * Both return -ENOTSUP when VPP lacks the API or the sonic-ext
-     * l2-protection feature is disabled.
+     * dst_mac. set replaces the whole entry; del removes it, and returns
+     * VPP_L2_PROTECTION_NO_SUCH_ENTRY if there is none. Both return -ENOTSUP
+     * when VPP lacks the API or the sonic-ext l2-protection feature is
+     * disabled. A call that fails otherwise, such as one whose reply timed
+     * out, may have been applied all the same.
      */
 #define VPP_L2_PROTECTION_MAX_MEMBERS 255
+#define VPP_L2_PROTECTION_NO_SUCH_ENTRY (-6) /* VNET_API_ERROR_NO_SUCH_ENTRY */
     typedef struct vpp_l2_protection_member_ {
         uint32_t tunnel_sw_if_index;
         uint8_t dst_mac[6];

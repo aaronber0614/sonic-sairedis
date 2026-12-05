@@ -296,7 +296,9 @@ struct VppMock
 
     /*
      * sonic-ext L2 protection: what VPP holds, by protected sw_if_index. A
-     * failing set or del changes nothing.
+     * failing set or del changes nothing, unless l2ProtApplyOnFailure, as
+     * when VPP applies a call whose reply times out. A del of an absent entry
+     * returns -6 (NO_SUCH_ENTRY), as VPP does.
      */
     struct L2Protection
     {
@@ -308,6 +310,7 @@ struct VppMock
     bool l2ProtSupported = true;
     int l2ProtSetResult = 0;
     int l2ProtDelResult = 0;
+    bool l2ProtApplyOnFailure = false;
     unsigned int l2ProtSetCalls = 0;
     unsigned int l2ProtDelCalls = 0;
     std::map<uint32_t, L2Protection> l2Prot;
