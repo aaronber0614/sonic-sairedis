@@ -727,6 +727,44 @@ do {                                                            \
 } while(0);
 
 /*
+ * WR() for a request tagged with a store_ptr() context (see
+ * complete_tagged_reply()): only its own reply ends the wait, with that
+ * reply's status. The reply to another request that timed out, which an
+ * untagged handler takes for the pending request's, is read past, as is the
+ * status it leaves, so a request VPP applied is not failed for it. The
+ * deadlines are WR()'s.
+ */
+#define WR_TAGGED(ret, context)                                 \
+do {                                                            \
+    f64 start_time = vat_time_now (vam);                        \
+    f64 hard_deadline = start_time + 10.0;                      \
+    f64 idle_deadline = start_time + 1.0;                       \
+    socket_client_main_t *scm = vam->socket_client_main;        \
+    int _wr_rv;                                                 \
+    ret = -99;                                                  \
+    tagged_reply_context = VPP_INVALID_CTX_INDEX;               \
+    while (1) {                                                 \
+        f64 now = vat_time_now (vam);                           \
+        if (now >= hard_deadline || now >= idle_deadline)       \
+            break;                                              \
+        if (scm && scm->socket_enable) {                        \
+            _wr_rv = vl_socket_client_read (1);                 \
+            if (_wr_rv == 0) {                                  \
+                idle_deadline = vat_time_now (vam) + 1.0;       \
+                if (idle_deadline > hard_deadline)              \
+                    idle_deadline = hard_deadline;              \
+            }                                                   \
+        }                                                       \
+        if (tagged_reply_context == (context)) {                \
+            ret = tagged_reply_status;                          \
+            break;                                              \
+        }                                                       \
+        vam->result_ready = 0;                                  \
+        vat_suspend (vam->vlib_main, 1e-5);                     \
+    }                                                           \
+} while(0);
+
+/*
  * Event-connection variants of M / S / PING / WR.
  *
  * The asynchronous VPP event stream is carried on a dedicated binary-API
@@ -1190,11 +1228,15 @@ static void set_reply_sw_if_index (vl_api_interface_index_t sw_if_index)
     vam->sw_if_index = sw_if_index;
 }
 
+/* the tagged request the last tagged reply read completed, and its status */
+static uint32_t tagged_reply_context = VPP_INVALID_CTX_INDEX;
+static int tagged_reply_status;
+
 /*
  * A request tagged with a store_ptr() context completes only on its own
  * reply. A reply to an earlier request that timed out, whose context was
- * released, completes nothing, so it can't end the WR() of the request now
- * pending.
+ * released, completes nothing, so it can't end the WR_TAGGED() of the
+ * request now pending.
  */
 static void complete_tagged_reply (uint32_t context, int retval)
 {
@@ -1202,15 +1244,18 @@ static void complete_tagged_reply (uint32_t context, int retval)
         return;
     }
     release_index(context);
+    tagged_reply_context = context;
+    tagged_reply_status = retval;
     set_reply_status(retval);
 }
 
 /*
- * The result of a request tagged with context, once WR() is done. If its own
- * reply didn't complete it, WR() timed out (-99) or another request's reply
- * ended it: release the context, so that its reply, should it come later,
- * completes nothing, and fail the request. The other reply's result is not
- * this request's: a TUNNEL_EXIST in it, say, would be taken as VPP's answer.
+ * The result of a request tagged with context, once WR_TAGGED() is done. If
+ * its own reply didn't complete it, the wait timed out (-99), or, after a
+ * plain WR(), another request's reply ended it: release the context, so that
+ * its reply, should it come later, completes nothing, and fail the request.
+ * Another reply's result is not this request's: a TUNNEL_EXIST in it, say,
+ * would be taken as VPP's answer.
  */
 static int finish_tagged_request (uint32_t context, int ret)
 {
@@ -4660,7 +4705,7 @@ int vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
     }
 
     S (mp);
-    WR (ret);
+    WR_TAGGED (ret, context);
     ret = finish_tagged_request(context, ret);
 
     if (ret == VNET_API_ERROR_FEATURE_DISABLED) {
@@ -4707,7 +4752,7 @@ int vpp_sonic_ext_l2_protection_del(uint32_t sw_if_index)
     mp->sw_if_index = htonl(sw_if_index);
 
     S (mp);
-    WR (ret);
+    WR_TAGGED (ret, context);
     ret = finish_tagged_request(context, ret);
 
     /* NO_SUCH_ENTRY is returned as is: the caller decides if absent is fine */
@@ -5969,7 +6014,7 @@ int vpp_sonic_ext_feature_get(const char *feature, bool *enabled)
     mp->context = context;
 
     S(mp);
-    WR(ret);
+    WR_TAGGED (ret, context);
     ret = finish_tagged_request(context, ret);
 
     if (ret) {
@@ -7500,7 +7545,7 @@ int vpp_bridge_domain_set_mac_age(uint32_t bd_id, uint8_t mac_age)
     mp->mac_age = mac_age;
     S (mp);
 
-    WR (ret);
+    WR_TAGGED (ret, context);
     ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) bd_id %u mac_age %u", __func__, ret, bd_id, mac_age); }
@@ -7595,7 +7640,7 @@ int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, u32 *sw_if
     mp->context = context;
 
     S (mp);
-    WR (ret);
+    WR_TAGGED (ret, context);
     ret = finish_tagged_request(context, ret);
 
     ret = vpp_normalize_ret(ret, !is_add, __func__);
@@ -8180,7 +8225,7 @@ int vpp_classify_table_create(uint32_t nbuckets, uint32_t memory_size,
     mp->context = context;
 
     S (mp);
-    WR (ret);
+    WR_TAGGED (ret, context);
     ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d)", __func__, ret); }
@@ -8217,7 +8262,7 @@ int vpp_classify_table_delete(uint32_t table_index)
     mp->context = context;
 
     S (mp);
-    WR (ret);
+    WR_TAGGED (ret, context);
     ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) table %u", __func__, ret, table_index); }
