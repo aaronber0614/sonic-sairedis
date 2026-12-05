@@ -267,6 +267,21 @@ static int test_protection_requests(void)
         get_index_ptr(sent_context) || sent_sw_if_index != 17)
         return 25;
 
+    /* refused before anything is sent */
+    if (vpp_sonic_ext_l2_protection_set(16, true, NULL, NULL, 0) != -EINVAL ||
+        vpp_sonic_ext_l2_protection_set(16, true, src_mac, NULL, 1) != -EINVAL ||
+        vpp_sonic_ext_l2_protection_set(16, true, src_mac, members,
+                                        VPP_L2_PROTECTION_MAX_MEMBERS + 1) != -EINVAL ||
+        protection_requests != 4)
+        return 26;
+
+    /* a VPP whose node is off applied nothing, as one with no node */
+    reply_status = VNET_API_ERROR_FEATURE_DISABLED;
+    if (vpp_sonic_ext_l2_protection_set(16, true, src_mac, members, 2) != -ENOTSUP ||
+        vpp_sonic_ext_l2_protection_del(16) != -ENOTSUP || protection_requests != 6)
+        return 27;
+    reply_status = 0;
+
     vec_free(socket.socket_tx_buffer);
     vat_main.socket_client_main = NULL;
     late_context = VPP_INVALID_CTX_INDEX;

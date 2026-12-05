@@ -269,6 +269,8 @@ struct VppMock
     bool rejectDuplicateVxlanTunnels = false;
     std::set<std::string> activeVxlanTunnels;
     int vxlanTunnelDelResult = 0;
+    // the next vpp_vxlan_tunnel_add_del adds that fail, changing nothing
+    unsigned int vxlanTunnelAddFailures = 0;
     int nbrAddDelResult = 0;
 
     /*
