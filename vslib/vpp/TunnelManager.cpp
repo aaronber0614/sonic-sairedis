@@ -690,23 +690,39 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
     restore_req.decap_any = true;
     const bool restore_takes_entry =
         old_decap_any && !decap_any && decap_any_entry_shared(restore_req, old_sw_if_index);
+    // An add whose reply is lost leaves a tunnel in VPP that nothing here
+    // tracks. It has the key of the tunnel deleted above, so VPP made it in
+    // this add: it goes too, so that the next add can take the key.
+    auto create = [&]() {
+        bool vpp_may_hold = false;
+        if (create_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
+                                   dst_mac.data(), &vpp_may_hold) == SAI_STATUS_SUCCESS) {
+            return true;
+        }
+        if (vpp_may_hold) {
+            TunnelVPPData lost;
+            lost.sw_if_index = ~0u;
+            if (remove_vpp_vxlan_encap(entry.req, lost, /*skip_neighbor=*/true) !=
+                SAI_STATUS_SUCCESS) {
+                SWSS_LOG_ERROR("Failed to delete the VXLAN tunnel of a failed add for VNI %u",
+                               entry.req.vni);
+            }
+        }
+        return false;
+    };
     entry.req.decap_any = decap_any;
-    bool created = create_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
-                                          dst_mac.data()) == SAI_STATUS_SUCCESS;
+    bool created = create();
     if (!created && restore_takes_entry) {
         SWSS_LOG_WARN("Failed to recreate VXLAN tunnel for VNI %u without decap_any; "
                       "trying again, as restoring it would take the source-independent "
                       "decap entry", entry.req.vni);
-        created = create_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
-                                         dst_mac.data()) == SAI_STATUS_SUCCESS;
+        created = create();
     }
     if (!created) {
         SWSS_LOG_ERROR("Failed to recreate VXLAN tunnel for VNI %u with decap_any=%d",
                        entry.req.vni, decap_any);
         entry.req.decap_any = old_decap_any;
-        const bool restored = !restore_takes_entry &&
-                              create_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
-                                                     dst_mac.data()) == SAI_STATUS_SUCCESS;
+        const bool restored = !restore_takes_entry && create();
         resume_notes();
         if (restored) {
             for (auto* shared : shared_entries) {

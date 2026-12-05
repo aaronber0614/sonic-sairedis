@@ -74,12 +74,13 @@ sai_status_t SwitchVpp::setBridgePort(
 }
 
 sai_object_id_t SwitchVpp::bridgePortProtectionVrf(
-        _In_ sai_object_id_t bridgePortId)
+        _In_ sai_object_id_t bridgePortId,
+        _Out_ bool& several)
 {
     SWSS_LOG_ENTER();
 
     sai_object_id_t vr = SAI_NULL_OBJECT_ID;
-    bool several = false;
+    several = false;
 
     for (const auto& member: m_objectHash.at(SAI_OBJECT_TYPE_VLAN_MEMBER))
     {
@@ -115,13 +116,6 @@ sai_object_id_t SwitchVpp::bridgePortProtectionVrf(
                 vr = rif_vr->value.oid;
             }
         }
-    }
-
-    if (several)
-    {
-        SWSS_LOG_WARN("bridge port %s is in VLANs routed in different VRFs; protection uses %s",
-                sai_serialize_object_id(bridgePortId).c_str(),
-                sai_serialize_object_id(vr).c_str());
     }
 
     if (vr != SAI_NULL_OBJECT_ID)
@@ -311,7 +305,9 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
         return fail(SAI_STATUS_FAILURE);
     }
 
-    sai_object_id_t vr = bridgePortProtectionVrf(bridgePortId);
+    bool severalVrfs = false;
+
+    sai_object_id_t vr = bridgePortProtectionVrf(bridgePortId, severalVrfs);
 
     sai_status_t status = m_tunnel_mgr.get_vxlan_inner_src_mac(vr, next.src_mac);
 
@@ -358,6 +354,20 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
     }
 
     std::sort(nexthops.begin(), nexthops.end());
+
+    // The members carry one VRF's L3VNI, and the node redirects every VLAN of
+    // the port: the peer would route the other VRFs' frames in that one. With
+    // no member, an active entry drops them. Members come back when the
+    // port's VLANs are routed in one VRF, as a VLAN member or router
+    // interface change syncs again.
+    if (severalVrfs)
+    {
+        SWSS_LOG_ERROR("bridge port %s is in VLANs routed in different VRFs; "
+                "protection is supported in one VRF only, so it has no member",
+                sid.c_str());
+
+        nexthops.clear();
+    }
 
     for (const auto& nh: nexthops)
     {

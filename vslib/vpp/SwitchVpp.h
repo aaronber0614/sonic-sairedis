@@ -2428,9 +2428,11 @@ namespace saivs
                     _In_ const sai_attribute_t* attr);
 
             // VRF of the bridge port's traffic: its VLANs' router interface,
-            // else the default virtual router
+            // else the default virtual router. several says whether its
+            // VLANs are routed in more than one VRF; the lowest is returned.
             sai_object_id_t bridgePortProtectionVrf(
-                    _In_ sai_object_id_t bridgePortId);
+                    _In_ sai_object_id_t bridgePortId,
+                    _Out_ bool& several);
 
             // Whether VPP has the sonic-ext l2-protection API with the feature
             // on; fails if the feature query does
