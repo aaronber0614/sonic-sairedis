@@ -162,6 +162,10 @@ struct VppMock
     // VPP joins an interface to its bridge domain, but
     // set_sw_interface_l2_bridge_by_index() times out on the reply
     bool joinByIndexReplyLost = false;
+    // VPP joins these interfaces to a bridge domain with a split horizon
+    // group, but set_sw_interface_l2_bridge_shg_by_index() times out on the
+    // reply
+    std::set<uint32_t> shgJoinRepliesLost;
     // ip_vrf_del() result for the address family that fails, IPv4 or IPv6
     int vrfDelResult = 0;
     bool vrfDelFailsIpv6 = false;
