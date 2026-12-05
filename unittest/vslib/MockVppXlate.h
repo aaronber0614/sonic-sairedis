@@ -277,6 +277,9 @@ struct VppMock
     int ipipDelResult = 0;
     // vpp_sw_interface_find_by_ip() result: -1 when no interface owns the IP
     int findByIpResult = -1;
+    // Calls to vpp_sw_interface_find_by_ip() and refresh_interfaces_list()
+    unsigned int findByIpCalls = 0;
+    unsigned int refreshInterfacesCalls = 0;
     // Encap TTL of the interfaces that have one, by name
     std::map<std::string, uint8_t> encapTtls;
     // The interfaces VPP fails to set an encap TTL on, with that TTL

@@ -614,6 +614,7 @@ extern "C" const char *__wrap_vpp_get_swif_name(const uint32_t swif_idx)
 extern "C" int __wrap_vpp_sw_interface_find_by_ip(vpp_ip_addr_t *, uint32_t, uint32_t *out_sw_if_index)
 {
     SWSS_LOG_ENTER();
+    vppMock().findByIpCalls++;
     if (vppMock().findByIpResult == 0 && out_sw_if_index != nullptr)
     {
         *out_sw_if_index = 1;
@@ -731,6 +732,7 @@ extern "C" int __wrap_set_sw_interface_l2_bridge(const char *name, uint32_t bd_i
 
 extern "C" int __wrap_refresh_interfaces_list() {
     SWSS_LOG_ENTER();
+    vppMock().refreshInterfacesCalls++;
     return 0;
 }
 extern "C" void __wrap_vpp_set_mac_event_cb(vpp_mac_event_cb_fn, void *) {
