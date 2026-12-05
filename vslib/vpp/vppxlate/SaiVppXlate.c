@@ -1875,14 +1875,14 @@ static void
 vl_api_sonic_ext_l2_protection_set_reply_t_handler(vl_api_sonic_ext_l2_protection_set_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    complete_tagged_reply(msg->context, retval);
 }
 
 static void
 vl_api_sonic_ext_l2_protection_del_reply_t_handler(vl_api_sonic_ext_l2_protection_del_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    complete_tagged_reply(msg->context, retval);
 }
 
 static void
@@ -4602,6 +4602,7 @@ int vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
 {
     vat_main_t *vam = &vat_main;
     vl_api_sonic_ext_l2_protection_set_t *mp;
+    uint32_t context;
     uint32_t i;
     int ret;
 
@@ -4614,9 +4615,21 @@ int vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
 
     VPP_LOCK();
 
+    /*
+     * Tagged, so that the late reply to a set or del that timed out can't
+     * pass for this one's: the caller would take as applied a path VPP may
+     * have refused.
+     */
+    context = store_ptr(&ret);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
+
     __plugin_msg_base = sonic_ext_l2_prot_msg_id_base;
 
     M22 (SONIC_EXT_L2_PROTECTION_SET, mp, sizeof (vl_api_sonic_ext_l2_protection_member_t) * n_members);
+    mp->context = context;
     mp->sw_if_index = htonl(sw_if_index);
     mp->active = active;
     memcpy(mp->src_mac, src_mac, sizeof(mp->src_mac));
@@ -4628,6 +4641,7 @@ int vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
 
     S (mp);
     WR (ret);
+    ret = finish_tagged_request(context, ret);
 
     if (ret == VNET_API_ERROR_FEATURE_DISABLED) {
         ret = -ENOTSUP;
@@ -4649,6 +4663,7 @@ int vpp_sonic_ext_l2_protection_del(uint32_t sw_if_index)
 {
     vat_main_t *vam = &vat_main;
     vl_api_sonic_ext_l2_protection_del_t *mp;
+    uint32_t context;
     int ret;
 
     if (!vpp_sonic_ext_l2_protection_supported())
@@ -4658,13 +4673,22 @@ int vpp_sonic_ext_l2_protection_del(uint32_t sw_if_index)
 
     VPP_LOCK();
 
+    /* tagged, as vpp_sonic_ext_l2_protection_set() is */
+    context = store_ptr(&ret);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
+
     __plugin_msg_base = sonic_ext_l2_prot_msg_id_base;
 
     M (SONIC_EXT_L2_PROTECTION_DEL, mp);
+    mp->context = context;
     mp->sw_if_index = htonl(sw_if_index);
 
     S (mp);
     WR (ret);
+    ret = finish_tagged_request(context, ret);
 
     /* NO_SUCH_ENTRY is returned as is: the caller decides if absent is fine */
     if (ret == VNET_API_ERROR_FEATURE_DISABLED) {
