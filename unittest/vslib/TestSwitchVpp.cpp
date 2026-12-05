@@ -4467,9 +4467,11 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
                     m_sw->create_internal(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry), m_switchId, 4, eattrs));
         }
 
+        // in m_encapMap unless given
         sai_object_id_t createEncapMapEntry(
                 sai_object_id_t vr,
-                uint32_t vni)
+                uint32_t vni,
+                sai_object_id_t map = SAI_NULL_OBJECT_ID)
         {
             SWSS_LOG_ENTER();
 
@@ -4480,7 +4482,7 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
             eattrs[0].id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE;
             eattrs[0].value.s32 = SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI;
             eattrs[1].id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP;
-            eattrs[1].value.oid = m_encapMap;
+            eattrs[1].value.oid = map != SAI_NULL_OBJECT_ID ? map : m_encapMap;
             eattrs[2].id = SAI_TUNNEL_MAP_ENTRY_ATTR_VIRTUAL_ROUTER_ID_KEY;
             eattrs[2].value.oid = vr;
             eattrs[3].id = SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_VALUE;
@@ -4737,6 +4739,45 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
                     m_sw->create_internal(SAI_OBJECT_TYPE_TUNNEL, sai_serialize_object_id(tunnel), m_switchId, 2, tattrs));
 
             return tunnel;
+        }
+
+        // a P2MP tunnel of the same VTEP whose VRF/VNI maps are in encapMap
+        sai_object_id_t createTunnelWithEncapMap(
+                sai_object_id_t encapMap)
+        {
+            SWSS_LOG_ENTER();
+
+            auto tunnel = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL, m_switchId);
+            sai_attribute_t tattrs[3];
+
+            tattrs[0].id = SAI_TUNNEL_ATTR_TYPE;
+            tattrs[0].value.s32 = SAI_TUNNEL_TYPE_VXLAN;
+            tattrs[1].id = SAI_TUNNEL_ATTR_ENCAP_SRC_IP;
+            tattrs[1].value.ipaddr = ipv4("10.0.0.1");
+            tattrs[2].id = SAI_TUNNEL_ATTR_ENCAP_MAPPERS;
+            tattrs[2].value.objlist.count = 1;
+            tattrs[2].value.objlist.list = &encapMap;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->create_internal(SAI_OBJECT_TYPE_TUNNEL, sai_serialize_object_id(tunnel), m_switchId, 3, tattrs));
+
+            return tunnel;
+        }
+
+        // the decap BVI binds since the calls were cleared, into the table of vr
+        void expectDecapInto(
+                sai_object_id_t vr)
+        {
+            SWSS_LOG_ENTER();
+
+            auto binds = vppCallsTo("set_interface_vrf");
+
+            ASSERT_EQ(2u, binds.size());
+
+            for (const auto& bind : binds)
+            {
+                EXPECT_EQ(m_sw->vpp_get_ip_vrf(vr)->m_vrf_id, bind.id);
+            }
         }
 
         // the bridge attaches and detaches of an interface: id the BD, sub_id the SHG
@@ -5636,32 +5677,19 @@ TEST_F(SwitchVppTunnelNexthop, RecreatedSharedTunnelKeepsTheActiveInnerMac)
 
 /*
  * A next hop through another tunnel, whose mapping puts the VNI into another
- * VRF, does not join the decap of a tunnel it shares: when the first VRF's
- * mapping goes, the tunnel decapsulates no more.
+ * VRF, does not join the decap of a tunnel it shares. It gets its own when
+ * the first VRF's mapping goes, and the tunnel loses decap_any only when
+ * that one goes too.
  */
 TEST_F(SwitchVppTunnelNexthop, LateDecapIntoAnotherVrfDoesNotJoinTheSharedDecap)
 {
     auto otherMap = createMap(SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI);
-    auto otherTunnel = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL, m_switchId);
-
-    sai_attribute_t tattrs[3];
-
-    tattrs[0].id = SAI_TUNNEL_ATTR_TYPE;
-    tattrs[0].value.s32 = SAI_TUNNEL_TYPE_VXLAN;
-    tattrs[1].id = SAI_TUNNEL_ATTR_ENCAP_SRC_IP;
-    tattrs[1].value.ipaddr = ipv4("10.0.0.1");
-    tattrs[2].id = SAI_TUNNEL_ATTR_ENCAP_MAPPERS;
-    tattrs[2].value.objlist.count = 1;
-    tattrs[2].value.objlist.list = &otherMap;
-
-    ASSERT_EQ(SAI_STATUS_SUCCESS,
-            m_sw->create_internal(SAI_OBJECT_TYPE_TUNNEL, sai_serialize_object_id(otherTunnel), m_switchId, 3, tattrs));
 
     sai_object_id_t nhA;
     sai_object_id_t nhB;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(4000, nhA, REMOTE_ROUTER_MAC));
-    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(4000, nhB, REMOTE_ROUTER_MAC, otherTunnel));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(4000, nhB, REMOTE_ROUTER_MAC, createTunnelWithEncapMap(otherMap)));
 
     sai_object_id_t entryA = createEncapMapEntry(m_vrA, 4000);
     uint32_t tunnel = 0;
@@ -5669,25 +5697,50 @@ TEST_F(SwitchVppTunnelNexthop, LateDecapIntoAnotherVrfDoesNotJoinTheSharedDecap)
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nhA, m_vrA, tunnel));
     ASSERT_TRUE(g_vxlanTunnelDecapAny.at(tunnel));
 
-    auto entryB = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, m_switchId);
+    vppMock().calls.clear();
 
-    sai_attribute_t eattrs[4];
+    sai_object_id_t entryB = createEncapMapEntry(m_vrB, 4000, otherMap);
 
-    eattrs[0].id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE;
-    eattrs[0].value.s32 = SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI;
-    eattrs[1].id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP;
-    eattrs[1].value.oid = otherMap;
-    eattrs[2].id = SAI_TUNNEL_MAP_ENTRY_ATTR_VIRTUAL_ROUTER_ID_KEY;
-    eattrs[2].value.oid = m_vrB;
-    eattrs[3].id = SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_VALUE;
-    eattrs[3].value.u32 = 4000;
+    EXPECT_TRUE(vppCallsTo("create_bvi_interface").empty());
 
-    ASSERT_EQ(SAI_STATUS_SUCCESS,
-            m_sw->create(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entryB), m_switchId, 4, eattrs));
+    vppMock().calls.clear();
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entryA)));
+    expectDecapInto(m_vrB);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nhA, m_vrA, tunnel));
+    EXPECT_TRUE(g_vxlanTunnelDecapAny.at(tunnel));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entryB)));
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nhA, m_vrA, tunnel));
     EXPECT_FALSE(g_vxlanTunnelDecapAny.at(tunnel));
+}
+
+/*
+ * The same next hop gets its decap when the next hop that decapsulates into
+ * the first VRF goes.
+ */
+TEST_F(SwitchVppTunnelNexthop, HeldBackDecapIsAddedWhenTheDecapsulatingNexthopGoes)
+{
+    auto otherMap = createMap(SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI);
+
+    sai_object_id_t nhA;
+    sai_object_id_t nhB;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(4000, nhA, REMOTE_ROUTER_MAC));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(4000, nhB, REMOTE_ROUTER_MAC, createTunnelWithEncapMap(otherMap)));
+
+    createEncapMapEntry(m_vrA, 4000);
+    createEncapMapEntry(m_vrB, 4000, otherMap);
+
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nhA)));
+    expectDecapInto(m_vrB);
+
+    uint32_t tunnel = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(nhB, m_vrB, tunnel));
+    EXPECT_TRUE(g_vxlanTunnelDecapAny.at(tunnel));
 }
 
 TEST_F(SwitchVppTunnelNexthop, P2pTunnelKeepsSourceCheckWhenMapEntryArrivesLate)
@@ -7399,6 +7452,43 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionGivesASendOnlyTunnelDecapAny)
         ASSERT_NE(~0u, tunnel);
         EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
     }
+}
+
+/*
+ * A route next hop kept out of a protection path's decap into another VRF
+ * gets its own when the protection path goes.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, HeldBackDecapIsAddedWhenTheProtectionPathGoes)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    auto otherMap = createMap(SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI);
+
+    sai_object_id_t routeNh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, routeNh, REMOTE_ROUTER_MAC, createTunnelWithEncapMap(otherMap)));
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2", createPeerTunnel("10.0.0.2")));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+    vppMock().calls.clear();
+
+    createEncapMapEntry(m_vrB, 1000, otherMap);
+
+    EXPECT_TRUE(vppCallsTo("create_bvi_interface").empty());
+
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    expectDecapInto(m_vrB);
+
+    uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
+
+    ASSERT_NE(~0u, tunnel);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
 }
 
 /*

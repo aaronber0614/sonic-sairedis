@@ -817,7 +817,8 @@ TunnelManager::attach_nexthop_vxlan_decap(
 
 void
 TunnelManager::install_nexthop_vxlan_decap_for_key(
-    _In_ const L2TunnelKey& key)
+    _In_ const L2TunnelKey& key,
+    _In_ sai_object_id_t exclude_entry_oid)
 {
     SWSS_LOG_ENTER();
 
@@ -837,7 +838,8 @@ TunnelManager::install_nexthop_vxlan_decap_for_key(
                 break;
             }
             // the VRF the next hop would have decapsulated into on creation
-            auto ip_vrf = find_l3_vxlan_vrf_for_vni(tunnel_obj.get(), key.vni);
+            auto ip_vrf = find_l3_vxlan_vrf_for_vni(tunnel_obj.get(), key.vni,
+                                                    exclude_entry_oid);
             if (!ip_vrf) {
                 continue;
             }
@@ -926,6 +928,7 @@ TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
     sai_object_id_t map_entry_oid = SAI_NULL_OBJECT_ID;
     sai_deserialize_object_id(serializedObjectId, map_entry_oid);
 
+    std::vector<L2TunnelKey> no_decap_keys;
     for (auto& nh_pair : m_tunnel_encap_nexthop_map) {
         std::shared_ptr<SaiDBObject> nh_obj;
         std::shared_ptr<SaiDBObject> tunnel_obj;
@@ -967,6 +970,7 @@ TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
                     shared_it->second.tunnel_data.bd_id = 0;
                     shared_it->second.tunnel_data.ip_vrf.reset();
                     shared_it->second.tunnel_data.decap_host_if.clear();
+                    no_decap_keys.push_back(entry.key);
                 }
             }
             entry.has_decap = false;
@@ -974,13 +978,21 @@ TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
             entry.tunnel_data.bd_id = 0;
             entry.tunnel_data.decap_host_if.clear();
 
-            if (entry.req.decap_any && !shared_still_has_decap) {
+            if (entry.req.decap_any && !shared_still_has_decap &&
+                shared_it == m_shared_encap_tunnels.end()) {
                 if (recreate_vpp_vxlan_encap_with_decap_any(entry, false) != SAI_STATUS_SUCCESS) {
                     SWSS_LOG_ERROR("Failed to clear decap_any for VNI %u on next hop %s",
                                    vni, nh_obj->get_id().c_str());
                 }
             }
         }
+    }
+
+    for (const auto& key : no_decap_keys) {
+        // a next hop kept out of the decap into this VRF can have its own
+        // now, before decap_any goes
+        install_nexthop_vxlan_decap_for_key(key, map_entry_oid);
+        clear_shared_vxlan_decap_any(key);
     }
 }
 
@@ -1276,6 +1288,8 @@ TunnelManager::release_shared_vxlan_encap(
         shared.encap_owners.erase(owner_it);
     }
     if (last_decap) {
+        // a next hop kept out of the decap into another VRF can have its own
+        install_nexthop_vxlan_decap_for_key(entry.key);
         // the release is done; a tunnel left with decap_any only bars an L2VNI
         clear_shared_vxlan_decap_any(entry.key);
     }
@@ -1606,6 +1620,7 @@ TunnelManager::release_protection_vxlan_tunnel(
     shared.protection_owners.erase(prot_it);
     if (last_decap) {
         // as in release_shared_vxlan_encap
+        install_nexthop_vxlan_decap_for_key(key);
         clear_shared_vxlan_decap_any(key);
     }
     return SAI_STATUS_SUCCESS;

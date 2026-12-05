@@ -552,10 +552,12 @@ namespace saivs
         /*
          * Give the next hops that name the VNI of the tunnel at key the decap
          * their VRF map asks for, held back while an L2 tunnel had the
-         * tunnel in a VLAN's bridge domain.
+         * tunnel in a VLAN's bridge domain, or while the tunnel decapsulated
+         * into another VRF. exclude_entry_oid is a map entry being removed.
          */
         void install_nexthop_vxlan_decap_for_key(
-                        _In_ const L2TunnelKey& key);
+                        _In_ const L2TunnelKey& key,
+                        _In_ sai_object_id_t exclude_entry_oid = SAI_NULL_OBJECT_ID);
 
         /*
          * Once nothing decapsulates from the shared tunnel at key, recreate
