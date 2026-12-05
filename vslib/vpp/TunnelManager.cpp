@@ -1866,9 +1866,16 @@ TunnelManager::create_vpp_vxlan_decap(
     tunnel_data.decap_router_mac = router_mac;
     tunnel_data.has_decap_router_mac = true;
     bool bridge_created = false;
+    bool tunnel_joined = false;
     auto rollback = [&]() -> sai_status_t {
         remove_decap_host_path(tunnel_data, hw_bvi_ifname);
         bool gone = delete_bvi_interface(hw_bvi_ifname) == 0;
+        // as in remove_vpp_vxlan_decap, the tunnel leaves the bridge domain
+        // before VPP deletes it
+        if (tunnel_joined) {
+            set_sw_interface_l2_bridge_by_index(tunnel_if_index, bd_id, false,
+                                                VPP_API_PORT_TYPE_NORMAL);
+        }
         if (bridge_created &&
             vpp_bridge_domain_add_del(tunnel_data.bd_id, false) != 0) {
             gone = false;
@@ -1903,13 +1910,15 @@ TunnelManager::create_vpp_vxlan_decap(
             hw_bvi_ifname, tunnel_data.vni);
     }
 
-    //Create bridge and set BVI to the BD
+    //Create bridge and set BVI to the BD. VPP creates the bridge domain with
+    //the join, and may have done so if only the reply was lost; deleting a
+    //bridge domain that is not there succeeds
+    bridge_created = true;
     vpp_status = set_sw_interface_l2_bridge(hw_bvi_ifname, bd_id, true, VPP_API_PORT_TYPE_BVI);
     if (vpp_status != 0) {
         SWSS_LOG_ERROR("Failed to add bvi interface to bd");
         return rollback();
     }
-    bridge_created = true;
 
     //bind bvi to vrf
     vpp_status = set_decap_bvi_table(hw_bvi_ifname, tunnel_data.ip_vrf->m_vrf_id);
@@ -1944,7 +1953,9 @@ TunnelManager::create_vpp_vxlan_decap(
         return rollback();
     }
 
-    //set vxlan tunnel to bridge domain
+    //set vxlan tunnel to bridge domain; as with the BVI, VPP may have done so
+    //if only the reply was lost
+    tunnel_joined = true;
     vpp_status = set_sw_interface_l2_bridge_by_index(tunnel_if_index, bd_id, true, VPP_API_PORT_TYPE_NORMAL);
     if (vpp_status != 0) {
         SWSS_LOG_ERROR("Failed to add tunnel interface to bd");
@@ -3997,9 +4008,11 @@ TunnelManager::create_vxlan_decap_term(
     memset(&tunnel_data.dst_ip, 0, sizeof(tunnel_data.dst_ip));
     tunnel_data.dst_ip.addr_family = vtep_ip.addr_family;
 
+    // The bridge domain IDs are shared with create_vpp_vxlan_decap, which
+    // has the rules for giving one back
     if (create_bvi_interface(bvi_mac, bd_id) != 0) {
-        SWSS_LOG_ERROR("Failed to create bvi interface for vxlan decap term");
-        m_switch_db->dynamic_bd_id_pool.free(bd_id);
+        SWSS_LOG_ERROR("Failed to create bvi interface bvi%d for vxlan decap term; "
+                       "its bridge domain ID is not used again", bd_id);
         return SAI_STATUS_FAILURE;
     }
     tunnel_data.decap_router_mac = router_mac;
@@ -4013,10 +4026,17 @@ TunnelManager::create_vxlan_decap_term(
     auto rollback_bd_bvi = [&]() {
         SWSS_LOG_ENTER();
         remove_decap_host_path(tunnel_data, hw_bvi_ifname);
-        delete_bvi_interface(hw_bvi_ifname);
-        m_switch_db->dynamic_bd_id_pool.free(bd_id);
+        bool gone = delete_bvi_interface(hw_bvi_ifname) == 0;
         refresh_interfaces_list();
-        vpp_bridge_domain_add_del(bd_id, false);
+        if (vpp_bridge_domain_add_del(bd_id, false) != 0) {
+            gone = false;
+        }
+        if (gone) {
+            m_switch_db->dynamic_bd_id_pool.free(bd_id);
+        } else {
+            SWSS_LOG_ERROR("VPP may still have %s or its bridge domain; "
+                           "the ID is not used again", hw_bvi_ifname);
+        }
     };
 
     if (interface_set_state(hw_bvi_ifname, true) != 0) {
@@ -4192,10 +4212,17 @@ TunnelManager::remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data)
     // Delete the BVI + bridge domain.
     snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", tunnel_data.bd_id);
     remove_decap_host_path(tunnel_data, hw_bvi_ifname);
-    delete_bvi_interface(hw_bvi_ifname);
-    m_switch_db->dynamic_bd_id_pool.free(tunnel_data.bd_id);
+    bool gone = delete_bvi_interface(hw_bvi_ifname) == 0;
     refresh_interfaces_list();
-    vpp_bridge_domain_add_del(tunnel_data.bd_id, false);
+    if (vpp_bridge_domain_add_del(tunnel_data.bd_id, false) != 0) {
+        gone = false;
+    }
+    if (gone) {
+        m_switch_db->dynamic_bd_id_pool.free(tunnel_data.bd_id);
+    } else {
+        SWSS_LOG_ERROR("VPP may still have %s or its bridge domain; "
+                       "the ID is not used again", hw_bvi_ifname);
+    }
 
     SWSS_LOG_NOTICE("VXLAN decap term: removed VTEP decap VNI %u bd %u",
                     tunnel_data.vni, tunnel_data.bd_id);
