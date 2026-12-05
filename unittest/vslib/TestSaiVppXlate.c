@@ -29,9 +29,15 @@ static unsigned int feature_requests;
 static uint32_t feature_sent_context;
 static int feature_reply_lost;
 
-/* VXLAN tunnel requests put on the wire, and whether the last was an add */
+/*
+ * VXLAN tunnel requests put on the wire, whether the last was an add, its
+ * tag, and whether its reply is lost or another request's ends its wait
+ */
 static unsigned int vxlan_requests;
 static uint8_t vxlan_sent_is_add;
+static uint32_t vxlan_sent_context;
+static int vxlan_reply_lost;
+static int vxlan_foreign_reply;
 
 void *__real__hash_set3(void *v, uword key, void *value, void *old_value);
 void *__real__hash_unset(void *v, uword key, void *old_value);
@@ -103,7 +109,7 @@ int __wrap_vl_socket_client_read(int wait)
     vl_api_create_subif_t *request = request_message;
     if (request == NULL) {
         /* WR() reads on for a reply that never comes */
-        assert(classify_reply_lost || feature_reply_lost);
+        assert(classify_reply_lost || feature_reply_lost || vxlan_reply_lost);
         return -1;
     }
     u16 msg_id = ntohs(request->_vl_msg_id);
@@ -172,9 +178,25 @@ int __wrap_vl_socket_client_read(int wait)
         vl_api_vxlan_add_del_tunnel_v3_reply_t reply = {0};
         ++vxlan_requests;
         vxlan_sent_is_add = tunnel->is_add;
-        reply.retval = htonl((uint32_t)reply_status);
-        reply.sw_if_index = htonl(tunnel->is_add && reply_status == 0 ? 77 : ~0u);
-        vl_api_vxlan_add_del_tunnel_v3_reply_t_handler(&reply);
+        vxlan_sent_context = tunnel->context;
+        if (vxlan_foreign_reply) {
+            /* the late reply to an untagged request ends the wait */
+            vl_api_ipip_add_tunnel_reply_t foreign = {0};
+            foreign.retval = htonl((uint32_t)VNET_API_ERROR_TUNNEL_EXIST);
+            foreign.sw_if_index = htonl(66);
+            vl_api_ipip_add_tunnel_reply_t_handler(&foreign);
+        } else if (!vxlan_reply_lost) {
+            /* the late reply to an add that timed out: VPP had the key */
+            reply.context = late_context;
+            reply.retval = htonl((uint32_t)VNET_API_ERROR_TUNNEL_EXIST);
+            reply.sw_if_index = htonl(66);
+            vl_api_vxlan_add_del_tunnel_v3_reply_t_handler(&reply);
+            assert(!vat_main.result_ready);
+            reply.context = tunnel->context;
+            reply.retval = htonl((uint32_t)reply_status);
+            reply.sw_if_index = htonl(tunnel->is_add && reply_status == 0 ? 77 : ~0u);
+            vl_api_vxlan_add_del_tunnel_v3_reply_t_handler(&reply);
+        }
     } else if (msg_id == VL_API_CREATE_SUBIF) {
         vl_api_create_subif_reply_t reply = {0};
         reply.context = request->context;
@@ -499,11 +521,50 @@ static int test_vxlan_tunnel_requests(void)
         return 51;
 
     reply_status = 0;
-    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != 0 || sw_if_index != 77)
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != 0 || sw_if_index != 77 ||
+        get_index_ptr(vxlan_sent_context))
         return 52;
+
+    /* VPP's reply to an add is lost: the add fails, and writes nothing */
+    vxlan_reply_lost = 1;
+    sw_if_index = 5;
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != -99 || vxlan_requests != 4 ||
+        vxlan_sent_context == VPP_INVALID_CTX_INDEX || get_index_ptr(vxlan_sent_context) ||
+        sw_if_index != 5)
+        return 53;
+    vxlan_reply_lost = 0;
+
+    /*
+     * The lost reply, a TUNNEL_EXIST, comes while the next add is pending: it
+     * neither ends that add's wait nor writes its sw_if_index, and the add
+     * gets VPP's answer to it
+     */
+    late_context = vxlan_sent_context;
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != 0 || vxlan_requests != 5 ||
+        vxlan_sent_context == late_context || get_index_ptr(vxlan_sent_context) ||
+        sw_if_index != 77)
+        return 54;
+
+    /* the late reply to an untagged request ends an add's wait: the add
+     * fails, and does not take that request's TUNNEL_EXIST for its own */
+    vxlan_foreign_reply = 1;
+    sw_if_index = 5;
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != -EAGAIN || vxlan_requests != 6 ||
+        get_index_ptr(vxlan_sent_context) || sw_if_index != 5)
+        return 55;
+    vxlan_foreign_reply = 0;
+
+    /* with no context slot free, nothing is sent */
+    uint32_t held = idx_map.index_map;
+    idx_map.index_map = ~0u;
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != -ENOMEM || vxlan_requests != 6 ||
+        sw_if_index != 5)
+        return 56;
+    idx_map.index_map = held;
 
     vec_free(socket.socket_tx_buffer);
     vat_main.socket_client_main = NULL;
+    late_context = VPP_INVALID_CTX_INDEX;
     return 0;
 }
 
@@ -614,8 +675,13 @@ int main(void)
         get_index_ptr(current_context) != (uintptr_t)&mac_age_request)
         return 11;
 
-    /* WR() ended on another request's reply: the pending request fails */
+    /* WR() ended on another request's reply: the pending request fails,
+     * whatever that reply's result */
     if (finish_tagged_request(current_context, 0) != -EAGAIN || get_index_ptr(current_context))
+        return 12;
+    current_context = store_ptr(&mac_age_request);
+    if (finish_tagged_request(current_context, VNET_API_ERROR_TUNNEL_EXIST) != -EAGAIN ||
+        get_index_ptr(current_context))
         return 12;
 
     /* The request's own reply completes it, with VPP's result */
