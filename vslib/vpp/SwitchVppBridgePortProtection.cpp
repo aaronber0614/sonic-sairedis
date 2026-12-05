@@ -630,6 +630,89 @@ sai_status_t SwitchVpp::setNextHopGroupMemberWithProtection(
     return status;
 }
 
+sai_status_t SwitchVpp::setTunnelMacWithProtection(
+        _In_ const std::string& serializedObjectId,
+        _In_ const sai_attribute_t* attr)
+{
+    SWSS_LOG_ENTER();
+
+    sai_object_id_t tunnelId = SAI_NULL_OBJECT_ID;
+    sai_deserialize_object_id(serializedObjectId, tunnelId);
+
+    // only the groups with a member through the tunnel: the failure of
+    // another bridge port is not this set's
+    std::set<sai_object_id_t> groups;
+
+    for (const auto& kv: m_bp_protection)
+    {
+        const sai_object_id_t nhgId = kv.second.nhg_oid;
+
+        if (groups.count(nhgId))
+        {
+            continue;
+        }
+
+        auto nhg = get_sai_object(SAI_OBJECT_TYPE_NEXT_HOP_GROUP, sai_serialize_object_id(nhgId));
+        auto children = nhg ? nhg->get_child_objs(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER) : nullptr;
+
+        if (children == nullptr)
+        {
+            continue;
+        }
+
+        for (const auto& child: *children)
+        {
+            auto nh = stored_attr(SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER, child.first,
+                    SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID);
+            auto tunnel = nh ? stored_attr(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh->value.oid),
+                    SAI_NEXT_HOP_ATTR_TUNNEL_ID) : nullptr;
+
+            if (tunnel && tunnel->value.oid == tunnelId)
+            {
+                groups.insert(nhgId);
+                break;
+            }
+        }
+    }
+
+    SaiAttrBackup backup;
+
+    CHECK_STATUS(backupAttr(SAI_OBJECT_TYPE_TUNNEL, serializedObjectId, attr->id, backup));
+
+    CHECK_STATUS(set_internal(SAI_OBJECT_TYPE_TUNNEL, serializedObjectId, attr));
+
+    sai_status_t status = SAI_STATUS_SUCCESS;
+
+    for (auto nhgId: groups)
+    {
+        sai_status_t s = resyncBridgePortProtections(nhgId);
+
+        if (s != SAI_STATUS_SUCCESS && status == SAI_STATUS_SUCCESS)
+        {
+            status = s;
+        }
+    }
+
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("tunnel %s: protection can't take its new VXLAN tunnel MAC: %s",
+                serializedObjectId.c_str(), sai_serialize_status(status).c_str());
+
+        if (restoreAttr(backup) != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("tunnel %s: failed to restore its VXLAN tunnel MAC",
+                    serializedObjectId.c_str());
+        }
+
+        for (auto nhgId: groups)
+        {
+            resyncBridgePortProtections(nhgId);
+        }
+    }
+
+    return status;
+}
+
 bool SwitchVpp::bridgePortProtectionSupported()
 {
     SWSS_LOG_ENTER();

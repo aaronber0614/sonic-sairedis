@@ -3202,9 +3202,7 @@ sai_status_t SwitchVpp::set_dispatch(
         attr->id == SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC)
     {
         // the peer router MAC: inner destination MAC of protection members
-        CHECK_STATUS(set_internal(objectType, serializedObjectId, attr));
-        resyncBridgePortProtections();
-        return SAI_STATUS_SUCCESS;
+        return setTunnelMacWithProtection(serializedObjectId, attr);
     }
 
     if (objectType == SAI_OBJECT_TYPE_NEXT_HOP_GROUP_MEMBER &&

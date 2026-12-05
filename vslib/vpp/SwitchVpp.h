@@ -2412,6 +2412,16 @@ namespace saivs
                     _In_ const std::string& serializedObjectId,
                     _In_ const sai_attribute_t* attr);
 
+            /*
+             * Change a tunnel's VXLAN_TUNNEL_MAC, the peer router MAC that
+             * protection members through it carry as inner destination. The
+             * bridge ports whose groups have such a member follow; if they
+             * can't, the tunnel keeps its MAC and the error is returned.
+             */
+            sai_status_t setTunnelMacWithProtection(
+                    _In_ const std::string& serializedObjectId,
+                    _In_ const sai_attribute_t* attr);
+
             // VRF of the bridge port's traffic: its VLANs' router interface,
             // else the default virtual router
             sai_object_id_t bridgePortProtectionVrf(
