@@ -4122,6 +4122,8 @@ TunnelManager::create_vxlan_decap_term(
 
     if (create_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS) {
         SWSS_LOG_ERROR("VXLAN decap term: failed to create tunnel for VNI %u", vni);
+        // VPP may have created the tunnel if only the reply was lost
+        tunnel_kept = true;
         rollback_bd_bvi();
         return SAI_STATUS_FAILURE;
     }

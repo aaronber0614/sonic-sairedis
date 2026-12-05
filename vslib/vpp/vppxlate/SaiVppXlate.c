@@ -1893,15 +1893,13 @@ static void
 vl_api_sonic_ext_feature_get_reply_t_handler(vl_api_sonic_ext_feature_get_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    bool *enabled = (bool *) get_index_ptr(msg->context);
 
-    if (msg->context) {
-        bool *enabled = (bool *) get_index_ptr(msg->context);
-        if (enabled) {
-            *enabled = msg->enabled ? true : false;
-        }
-        release_index(msg->context);
+    if (!enabled) {
+        return;
     }
+    *enabled = msg->enabled ? true : false;
+    complete_tagged_reply(msg->context, retval);
 }
 
 static void
@@ -5931,6 +5929,7 @@ int vpp_sonic_ext_feature_get(const char *feature, bool *enabled)
 {
     vat_main_t *vam = &vat_main;
     vl_api_sonic_ext_feature_get_t *mp;
+    uint32_t context;
     int ret;
 
     if (!feature || !enabled) {
@@ -5939,16 +5938,24 @@ int vpp_sonic_ext_feature_get(const char *feature, bool *enabled)
 
     VPP_LOCK();
 
+    /* tagged, so that the reply to a query that timed out writes nothing */
+    context = store_ptr(enabled);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
+
     __plugin_msg_base = sonic_ext_msg_id_base;
     M (SONIC_EXT_FEATURE_GET, mp);
 
     /* Fixed 64-byte field, and M() has already zeroed the message, so a bounded
      * copy leaves it NUL-terminated. */
     strncpy((char *)mp->feature, feature, sizeof(mp->feature) - 1);
-    mp->context = store_ptr(enabled);
+    mp->context = context;
 
     S(mp);
     WR(ret);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) {
         SAIVPP_ERROR("%s failed(%d) feature %s", __func__, ret, feature);
