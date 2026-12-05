@@ -797,6 +797,32 @@ sai_status_t SwitchVpp::updateIpRoute(
         return status;
     }
 
+    // get_vr_router_mac() skips VLAN RIFs that are a route's next hop, so a
+    // route moving to or from a RIF can change the VRF's L3VNI router MAC.
+    bool touches_rif = false;
+    if (attr->id == SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID)
+    {
+        auto is_rif = [](sai_object_id_t oid) {
+            return oid != SAI_NULL_OBJECT_ID &&
+                RealObjectIdManager::objectTypeQuery(oid) == SAI_OBJECT_TYPE_ROUTER_INTERFACE;
+        };
+        sai_attribute_t old_nh = {};
+        old_nh.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+        auto route_obj = get_sai_object(SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId);
+        touches_rif = is_rif(attr->value.oid) ||
+            (route_obj && route_obj->get_attr(old_nh) == SAI_STATUS_SUCCESS && is_rif(old_nh.value.oid));
+    }
+    auto refreshL3VniRouterMac = [&]() {
+        if (!touches_rif)
+        {
+            return;
+        }
+        sai_route_entry_t route_entry{};
+        sai_deserialize_route_entry(serializedObjectId, route_entry);
+        m_tunnel_mgr.refresh_l3_vni_router_mac(route_entry.vr_id);
+        resyncBridgePortProtections();
+    };
+
     if (is_ip_nbr_active() == true) {
         SWSS_LOG_NOTICE("ip route entry update %s", serializedObjectId.c_str());
         SaiModDBObject route_mod_obj(this, SAI_OBJECT_TYPE_ROUTE_ENTRY, serializedObjectId, 1, attr);
@@ -926,6 +952,7 @@ sai_status_t SwitchVpp::updateIpRoute(
             m_routeCounterStatsBaseMap[counter_oid] = new_counter_base;
         }
 
+        refreshL3VniRouterMac();
         return SAI_STATUS_SUCCESS;
     }
 
@@ -957,6 +984,7 @@ sai_status_t SwitchVpp::updateIpRoute(
         m_routeCounterStatsBaseMap[counter_oid] = new_counter_base;
     }
 
+    refreshL3VniRouterMac();
     return SAI_STATUS_SUCCESS;
 }
 

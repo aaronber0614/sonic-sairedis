@@ -5794,6 +5794,48 @@ TEST_F(SwitchVppTunnelNexthop, VirtualRouterSrcMacOverridesSviAndUpdatesTunnels)
     EXPECT_EQ("02:00:de:ad:be:ef", vppMock().macs.at(encapBvi));
 }
 
+TEST_F(SwitchVppTunnelNexthop, RouteMovingToAndFromARifRefreshesTheL3VniMac)
+{
+    const uint8_t lowMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x68, 0x01 };
+    const uint8_t highMac[6] = { 0x02, 0x00, 0xc0, 0xa8, 0x68, 0x02 };
+
+    sai_object_id_t lowRif = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 100, lowMac, &lowRif));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3000, highMac));
+
+    vppMock().calls.clear();
+
+    // Both VLAN RIFs are unnumbered, so the lowest VLAN supplies the MAC.
+    sai_object_id_t nh = SAI_NULL_OBJECT_ID;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+    auto setMacs = vppCallsTo("sw_interface_set_mac_by_index");
+    ASSERT_EQ(1u, setMacs.size());
+    EXPECT_EQ("02:00:c0:a8:68:01", setMacs[0].name);
+
+    auto route = createIpv4Route(m_vrB, "10.100.0.0", "255.255.255.0", nh);
+
+    vppMock().calls.clear();
+
+    // Routing through the VLAN 100 RIF numbers it, as a route created on it would.
+    sai_attribute_t nhAttr{};
+    nhAttr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+    nhAttr.value.oid = lowRif;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_ROUTE_ENTRY, route, &nhAttr));
+
+    setMacs = vppCallsTo("sw_interface_set_mac_by_index");
+    ASSERT_EQ(1u, setMacs.size());
+    EXPECT_EQ("02:00:c0:a8:68:02", setMacs[0].name);
+
+    vppMock().calls.clear();
+
+    nhAttr.value.oid = nh;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_ROUTE_ENTRY, route, &nhAttr));
+
+    setMacs = vppCallsTo("sw_interface_set_mac_by_index");
+    ASSERT_EQ(1u, setMacs.size());
+    EXPECT_EQ("02:00:c0:a8:68:01", setMacs[0].name);
+}
+
 /*
  * The kernel side of the decap host path, replaced: which VRF device each
  * kernel netdev is enslaved to, IPv6 disables, and the redirects asked for.
