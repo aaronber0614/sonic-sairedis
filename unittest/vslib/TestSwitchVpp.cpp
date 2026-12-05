@@ -8067,6 +8067,78 @@ TEST_F(SwitchVppBridgePortProtectionVpp, PartlyFailedNexthopRemovalStillLetsTheP
 }
 
 /*
+ * When the next hop holding a tunnel's decap goes while another next hop
+ * still sends through it, the tunnel is created again without decap_any,
+ * then with it for the protection path kept out. The sending next hop's
+ * route and the protection member both end on the last tunnel.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, KeptOutProtectionPathAndASendingNexthopEndOnOneTunnel)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sid(m_decapEntry)));
+
+    auto otherMap = createMap(SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI);
+
+    createEncapMapEntry(m_vrB, 1000, otherMap);
+
+    sai_object_id_t routeNh;
+    sai_object_id_t sendNh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, routeNh, REMOTE_ROUTER_MAC, createTunnelWithEncapMap(otherMap)));
+    // no VRF for the VNI on its tunnel, so it only sends
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, sendNh, REMOTE_ROUTER_MAC, createUnmappedTunnel()));
+
+    std::string route = createIpv4Route(m_vrB, "192.0.2.0", "255.255.255.0", sendNh);
+    const auto routeKey = std::make_pair(tableOf(m_vrB), std::string("192.0.2.0/24"));
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2", createPeerTunnel("10.0.0.2")));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, &m_decapEntry));
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(vppEntry()->members.empty());
+
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(routeNh)));
+
+    std::vector<uint32_t> added;
+
+    for (const auto& c: vppCallsTo("vpp_vxlan_tunnel_add_del"))
+    {
+        if (c.flag)
+        {
+            added.push_back(c.sub_id);
+        }
+    }
+
+    ASSERT_EQ(2u, added.size());
+    EXPECT_FALSE(g_vxlanTunnelDecapAny.at(added[0]));
+
+    const uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
+
+    EXPECT_EQ(added[1], tunnel);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    expectDecapInto(m_vrA);
+
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnel, vppEntry()->members[0].first);
+    EXPECT_EQ(memberTo("10.0.0.2"), vppEntry()->members[0]);
+
+    uint32_t sw_if_index = ~0u;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(sendNh, m_vrB, sw_if_index));
+    EXPECT_EQ(tunnel, sw_if_index);
+    EXPECT_EQ((std::vector<uint32_t>{tunnel}), vppMock().fibRoutePaths.at(routeKey));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTE_ENTRY, route));
+}
+
+/*
  * A tunnel's owners are keyed by next hop, so a route next hop cannot also
  * be a protection path.
  */
