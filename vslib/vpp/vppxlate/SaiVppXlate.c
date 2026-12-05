@@ -641,6 +641,11 @@ void os_exit(int code) {}
  * This lets the SAI backend re-run a create/remove cycle in one process
  * (e.g. host-interface recreate) without failing on leftover VPP state.
  */
+_Static_assert(VPP_VXLAN_TUNNEL_EXIST == VNET_API_ERROR_TUNNEL_EXIST,
+               "VPP_VXLAN_TUNNEL_EXIST must be VPP's TUNNEL_EXIST");
+_Static_assert(VPP_L2_PROTECTION_NO_SUCH_ENTRY == VNET_API_ERROR_NO_SUCH_ENTRY,
+               "VPP_L2_PROTECTION_NO_SUCH_ENTRY must be VPP's NO_SUCH_ENTRY");
+
 static inline int vpp_normalize_ret(int ret, bool is_del, const char *func)
 {
     if (is_del && ret == VNET_API_ERROR_NO_SUCH_ENTRY) {

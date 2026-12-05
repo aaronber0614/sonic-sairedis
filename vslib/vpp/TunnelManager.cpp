@@ -1724,6 +1724,10 @@ TunnelManager::create_vpp_vxlan_encap(
     SWSS_LOG_INFO("create vxlan tunnel src %s dst %s vni %d: sw_if_index,%d, status %d",
             src_ip_str, dst_ip_str,
             req.vni, sw_if_index, vpp_status);
+    if (vpp_status == VPP_VXLAN_TUNNEL_EXIST) {
+        SWSS_LOG_ERROR("Failed to create vxlan tunnel: VPP has one with its key");
+        return SAI_STATUS_ITEM_ALREADY_EXISTS;
+    }
     if (vpp_status != 0) {
         SWSS_LOG_ERROR("Failed to create vxlan tunnel");
         return SAI_STATUS_FAILURE;
@@ -3326,8 +3330,14 @@ TunnelManager::install_l3_vxlan_decap_terms(
         }
 
         TunnelVPPData td;
-        if (create_vxlan_decap_term(vtep_ip, vni, ip_vrf, td)
-                != SAI_STATUS_SUCCESS) {
+        sai_status_t term_status = create_vxlan_decap_term(vtep_ip, vni, ip_vrf, td);
+        // A tunnel VPP has may hold the key of the term's placeholder; that
+        // ID stays out of use, so another try gets another placeholder
+        for (int retries = 2; term_status == SAI_STATUS_ITEM_ALREADY_EXISTS && retries > 0; retries--) {
+            td = TunnelVPPData();
+            term_status = create_vxlan_decap_term(vtep_ip, vni, ip_vrf, td);
+        }
+        if (term_status != SAI_STATUS_SUCCESS) {
             SWSS_LOG_ERROR("VXLAN decap map entry %s: decap create failed VNI %u",
                            map_entry_serialized_oid.c_str(), vni);
             continue;
@@ -3940,7 +3950,11 @@ TunnelManager::vxlan_secondary_vtep_local_receive(
  *  - created after the term, it overwrites that key, and deleting the term
  *    then looks the key up and deletes the next-hop tunnel instead.
  * The IPv4 dst is the term's bridge domain ID in 240.0.0.0/8, which is
- * reserved (class E), so no real VTEP uses it, and not multicast. As for IPv6,
+ * reserved (class E), so no real VTEP should use it, and not multicast.
+ * Should a tunnel VPP has hold a placeholder's key all the same, such as a
+ * next hop to a class E peer, VPP refuses the term with TUNNEL_EXIST: the
+ * term then leaves that tunnel alone, its ID stays out of use, and
+ * install_l3_vxlan_decap_terms tries the next. As for IPv6,
  * a tunnel VPP still has from a term that failed, or that went while VPP
  * refused the delete, then doesn't keep the VTEP's next term for the VNI out.
  * SONiC starts VPP with "no-class-e-drop", so the FIB does not drop it:
@@ -4113,8 +4127,9 @@ TunnelManager::create_vxlan_decap_term(
     // Its add registers the source-independent decap entry (VTEP IP, VNI).
     vpp_vxlan_tunnel_t req;
     memset(&req, 0, sizeof(req));
-    req.dst_port = m_vxlan_port;
-    req.src_port = m_vxlan_port;
+    tunnel_data.vxlan_port = m_vxlan_port;
+    req.dst_port = tunnel_data.vxlan_port;
+    req.src_port = tunnel_data.vxlan_port;
     req.instance = ~0;
     req.vni = vni;
     req.decap_next_index = ~0;
@@ -4123,7 +4138,17 @@ TunnelManager::create_vxlan_decap_term(
     sai_ip_address_t_to_vpp_ip_addr_t(vtep_ip_nc, req.src_address);
     vxlan_decap_term_set_dst(req.src_address, bd_id, req.dst_address);
 
-    if (create_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS) {
+    sai_status_t create_status = create_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
+    if (create_status == SAI_STATUS_ITEM_ALREADY_EXISTS) {
+        // Another tunnel has the placeholder's key: it is not the term's to
+        // delete, and the ID stays out of use while that tunnel may be there
+        SWSS_LOG_ERROR("VXLAN decap term: VPP has a tunnel with the key of %s for VNI %u",
+                       hw_bvi_ifname, vni);
+        tunnel_kept = true;
+        rollback_bd_bvi();
+        return SAI_STATUS_ITEM_ALREADY_EXISTS;
+    }
+    if (create_status != SAI_STATUS_SUCCESS) {
         SWSS_LOG_ERROR("VXLAN decap term: failed to create tunnel for VNI %u", vni);
         // VPP may have created the tunnel if only the reply was lost, so it is
         // deleted by its key, which names the ID: the ID stays out of use if
@@ -4209,8 +4234,9 @@ TunnelManager::remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data)
     // Unbridge + delete the decap VXLAN tunnel.
     vpp_vxlan_tunnel_t req;
     memset(&req, 0, sizeof(req));
-    req.dst_port = m_vxlan_port;
-    req.src_port = m_vxlan_port;
+    // the port the tunnel was created with, which is part of its key
+    req.dst_port = tunnel_data.vxlan_port;
+    req.src_port = tunnel_data.vxlan_port;
     req.instance = ~0;
     req.vni = tunnel_data.vni;
     req.decap_next_index = ~0;

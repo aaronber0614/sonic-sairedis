@@ -59,6 +59,9 @@ namespace saivs
         sai_object_id_t tunnel_map_entry_oid = SAI_NULL_OBJECT_ID;
         uint32_t l2_output_drop_table_index = ~0u;
         uint8_t l2_shg = 0;   // split horizon group in the VLAN's bridge domain
+        // UDP port a decap term's tunnel was created with. VPP keys tunnels
+        // on it, and SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT can change it since.
+        u_int16_t vxlan_port = 0;
     };
 
     /**
@@ -504,6 +507,8 @@ namespace saivs
         // Install decap for one VTEP/VNI: a BD/BVI bound to the mapper VRF
         // and a source-independent VXLAN tunnel. Non-local VTEPs also need a
         // VRF0 local-receive route; local interface addresses already have one.
+        // SAI_STATUS_ITEM_ALREADY_EXISTS when VPP already has a tunnel with
+        // the key of the term's placeholder: its ID then stays out of use.
         sai_status_t create_vxlan_decap_term(
                         _In_  const sai_ip_address_t& vtep_ip,
                         _In_  uint32_t vni,
@@ -605,7 +610,9 @@ namespace saivs
          * @param skip_neighbor When true, skip adding IP neighbor entries.
          *        Set to true for L2 VXLAN tunnels that don't need L3 neighbor
          *        entries for inner-ether forwarding.
-         * @return SAI_STATUS_SUCCESS on success, error status on failure.
+         * @return SAI_STATUS_SUCCESS on success; SAI_STATUS_ITEM_ALREADY_EXISTS
+         *         when VPP already has a tunnel with the key of req, and
+         *         created nothing; another error status on other failures.
          */
         sai_status_t create_vpp_vxlan_encap(
                         _In_  vpp_vxlan_tunnel_t& req,

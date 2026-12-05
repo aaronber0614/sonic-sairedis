@@ -706,6 +706,9 @@ typedef enum {
      * outside the VPP API lock. Returns 0 on success. */
     extern int vpp_bfd_session_dump(vpp_bfd_session_cb_fn cb, void *ctx);
 
+    /* An add whose key (src, dst, src_port, encap VRF, VNI) VPP already has
+     * returns VPP_VXLAN_TUNNEL_EXIST and creates nothing. */
+#define VPP_VXLAN_TUNNEL_EXIST (-75) /* VNET_API_ERROR_TUNNEL_EXIST */
     extern int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add,  uint32_t *sw_if_index);
     extern int vpp_ip_addr_t_to_string(vpp_ip_addr_t *ip_addr, char *buffer, size_t maxlen);
     extern int vpp_my_sid_entry_add_del(vpp_my_sid_entry_t *my_sid, bool is_del);
