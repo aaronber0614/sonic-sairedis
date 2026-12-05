@@ -2295,19 +2295,22 @@ vl_api_sw_interface_span_enable_disable_reply_t_handler(vl_api_sw_interface_span
 
 /* classify API reply handlers */
 
+/*
+ * Table create and delete are tagged: the late reply to one that timed out
+ * neither writes the table index of a caller that has returned nor completes
+ * the request now pending.
+ */
 static void vl_api_classify_add_del_table_reply_t_handler(
     vl_api_classify_add_del_table_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    uint32_t *table_index = (uint32_t *) get_index_ptr(msg->context);
 
-    if (msg->context) {
-        uint32_t *table_index = (uint32_t *) get_index_ptr(msg->context);
-        if (table_index) {
-            *table_index = ntohl(msg->new_table_index);
-        }
-        release_index(msg->context);
+    if (!table_index) {
+        return;
     }
+    *table_index = ntohl(msg->new_table_index);
+    complete_tagged_reply(msg->context, retval);
 }
 
 static void vl_api_classify_add_del_session_reply_t_handler(
@@ -8106,9 +8109,16 @@ int vpp_classify_table_create(uint32_t nbuckets, uint32_t memory_size,
 {
     vat_main_t *vam = &vat_main;
     vl_api_classify_add_del_table_t *mp;
+    uint32_t context;
     int ret;
 
     VPP_LOCK();
+
+    context = store_ptr(new_table_index);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
 
     __plugin_msg_base = classify_msg_id_base;
 
@@ -8126,10 +8136,11 @@ int vpp_classify_table_create(uint32_t nbuckets, uint32_t memory_size,
     mp->current_data_offset = 0;
     mp->mask_len = htonl(mask_len);
     clib_memcpy(mp->mask, mask, mask_len);
-    mp->context = store_ptr(new_table_index);
+    mp->context = context;
 
     S (mp);
     WR (ret);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d)", __func__, ret); }
     else { SAIVPP_INFO("%s table_index=%u", __func__, *new_table_index); }
@@ -8142,10 +8153,18 @@ int vpp_classify_table_delete(uint32_t table_index)
 {
     vat_main_t *vam = &vat_main;
     vl_api_classify_add_del_table_t *mp;
+    uint32_t context;
     int ret;
     uint32_t dummy_idx = ~0u;
 
     VPP_LOCK();
+
+    /* tagged, as vpp_classify_table_create() is */
+    context = store_ptr(&dummy_idx);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
 
     __plugin_msg_base = classify_msg_id_base;
 
@@ -8154,10 +8173,11 @@ int vpp_classify_table_delete(uint32_t table_index)
     mp->del_chain = true;
     mp->table_index = htonl(table_index);
     mp->mask_len = 0;
-    mp->context = store_ptr(&dummy_idx);
+    mp->context = context;
 
     S (mp);
     WR (ret);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) table %u", __func__, ret, table_index); }
     else { SAIVPP_INFO("%s table %u", __func__, table_index); }

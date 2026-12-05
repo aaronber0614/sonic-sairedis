@@ -3918,8 +3918,19 @@ TunnelManager::vxlan_secondary_vtep_local_receive(
  * "ip46_address_is_ip4(src) != ip46_address_is_ip4(dst)"). For IPv6 the
  * unspecified :: is misclassified as IPv4 by ip46_address_is_ip4() (its top 12
  * bytes are zero), which would fail the family-match check and reject the
- * tunnel. So for IPv6 use a non-zero, non-multicast placeholder derived from
- * src: it is guaranteed IPv6-classified and different from src.
+ * tunnel.
+ *
+ * VPP keys an IPv6 tunnel on (remote, port/fib/vni) without the local address,
+ * and patch 0017 keys the source-independent entry of a decap_any tunnel on
+ * (local, port/fib/vni) in the same table. So the IPv6 dst must not be an
+ * address a real peer or VTEP can have, or the term blocks an EVPN tunnel to
+ * that peer with TUNNEL_EXIST, and it should differ per local VTEP, since two
+ * VTEPs can have a term for the same VNI. It is taken from the discard-only
+ * prefix 100::/64 (RFC 6666), with the two halves of src XOR-ed into the
+ * interface ID: never a real address, never multicast, IPv6-classified, and
+ * never src. VTEPs that share their /64 or their interface ID get different
+ * placeholders; two others get the same one only if their prefixes differ
+ * exactly as their interface IDs do, and VPP then refuses the later term.
  *
  * IPv4 cannot use 0.0.0.0 either. VPP keys an IPv4 tunnel on
  * (remote | local << 32, port/fib/vni), and patch 0017 keys the
@@ -3943,19 +3954,15 @@ vxlan_decap_term_set_dst(_In_ const vpp_ip_addr_t& src, _Out_ vpp_ip_addr_t& dst
     SWSS_LOG_ENTER();
 
     if (src.sa_family == AF_INET6) {
+        const uint8_t* s = src.addr.ip6.sin6_addr.s6_addr;
+        uint8_t* d = dst.addr.ip6.sin6_addr.s6_addr;
+
         dst.sa_family = AF_INET6;
-        memcpy(&dst.addr.ip6.sin6_addr, &src.addr.ip6.sin6_addr,
-               sizeof(struct in6_addr));
-        /* dst is a decap-only placeholder, never used for forwarding; it only
-         * has to pass VPP's family-match check, i.e. ip46_address_is_ip4(dst)
-         * must stay false (top 12 bytes not all zero) and dst != src. Flipping
-         * s6_addr[8] gives dst != src, but on its own it is not airtight: for a
-         * src whose top 12 bytes are zero except s6_addr[8] == 0x01 the flip
-         * would zero all 12 bytes and misclassify dst as IPv4. Also force a
-         * fixed non-zero, non-multicast high-order byte so the top 12 bytes can
-         * never collapse to zero regardless of src (correct by construction). */
-        dst.addr.ip6.sin6_addr.s6_addr[8] ^= 0x01;   /* guarantee dst != src */
-        dst.addr.ip6.sin6_addr.s6_addr[0]  = 0x20;   /* non-zero, non-multicast */
+        memset(d, 0, 8);
+        d[0] = 0x01;                                   /* 100::/64 */
+        for (int i = 0; i < 8; i++) {
+            d[8 + i] = s[i] ^ s[8 + i];
+        }
     } else {
         dst.sa_family = AF_INET;
         dst.addr.ip4.sin_addr.s_addr = htonl(0xF0000001);   /* 240.0.0.1 */
@@ -4023,12 +4030,14 @@ TunnelManager::create_vxlan_decap_term(
 
     // Rollback the BD/BVI state allocated so far. Used on any setup failure
     // before the decap tunnel is created (mirrors the checked ladder below).
+    // The bridge domain is deleted only once the BVI join may have created it.
+    bool bridge_created = false;
     auto rollback_bd_bvi = [&]() {
         SWSS_LOG_ENTER();
         remove_decap_host_path(tunnel_data, hw_bvi_ifname);
         bool gone = delete_bvi_interface(hw_bvi_ifname) == 0;
         refresh_interfaces_list();
-        if (vpp_bridge_domain_add_del(bd_id, false) != 0) {
+        if (bridge_created && vpp_bridge_domain_add_del(bd_id, false) != 0) {
             gone = false;
         }
         if (gone) {
@@ -4049,6 +4058,9 @@ TunnelManager::create_vxlan_decap_term(
         SWSS_LOG_WARN("%s has no host path: the switch's own addresses in the VRF of VNI %u are unreachable over the tunnel",
             hw_bvi_ifname, vni);
     }
+    // VPP creates the bridge domain with the join, and may have done so if
+    // only the reply was lost
+    bridge_created = true;
     if (set_sw_interface_l2_bridge(hw_bvi_ifname, bd_id, true, VPP_API_PORT_TYPE_BVI) != 0) {
         SWSS_LOG_ERROR("VXLAN decap term: failed to bridge BVI %s into bd %u for VNI %u",
                        hw_bvi_ifname, bd_id, vni);
