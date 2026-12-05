@@ -1207,15 +1207,16 @@ static void complete_tagged_reply (uint32_t context, int retval)
 
 /*
  * The result of a request tagged with context, once WR() is done. If its own
- * reply didn't complete it, WR() timed out or another request's reply ended
- * it: release the context, so that its reply, should it come later, completes
- * nothing, and fail the request.
+ * reply didn't complete it, WR() timed out (-99) or another request's reply
+ * ended it: release the context, so that its reply, should it come later,
+ * completes nothing, and fail the request. The other reply's result is not
+ * this request's: a TUNNEL_EXIST in it, say, would be taken as VPP's answer.
  */
 static int finish_tagged_request (uint32_t context, int ret)
 {
     if (get_index_ptr(context)) {
         release_index(context);
-        return ret ? ret : -EAGAIN;
+        return ret == -99 ? ret : -EAGAIN;
     }
 
     return ret;
@@ -2019,14 +2020,23 @@ vl_api_bridge_domain_details_t_handler (vl_api_bridge_domain_details_t *mp)
     SAIVPP_INFO("bridge member count: %d", ntohl(mp->n_sw_ifs));
 }
 
+/*
+ * Tunnel add and delete are tagged: the late reply to one that timed out
+ * neither writes the sw_if_index of a caller that has returned nor completes
+ * the request now pending, which would take a TUNNEL_EXIST for its own.
+ */
 static void
 vl_api_vxlan_add_del_tunnel_v3_reply_t_handler (
     vl_api_vxlan_add_del_tunnel_v3_reply_t * msg)
 {
-    set_reply_sw_if_index(ntohl(msg->sw_if_index));
-
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    u32 *sw_if_index = (u32 *) get_index_ptr(msg->context);
+
+    if (!sw_if_index) {
+        return;
+    }
+    *sw_if_index = ntohl(msg->sw_if_index);
+    complete_tagged_reply(msg->context, retval);
 }
 
 static void
@@ -7505,11 +7515,23 @@ int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, u32 *sw_if
 {
     vat_main_t *vam = &vat_main;
     vl_api_vxlan_add_del_tunnel_v3_t *mp;
+    uint32_t context;
     int ret;
     vpp_ip_addr_t *addr;
     vl_api_address_t *api_addr;
 
+    if (!sw_if_index) {
+        return -EINVAL;
+    }
+
     VPP_LOCK();
+
+    /* the reply handler writes *sw_if_index, for this request only */
+    context = store_ptr(sw_if_index);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
 
     __plugin_msg_base = vxlan_msg_id_base;
 
@@ -7528,6 +7550,7 @@ int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, u32 *sw_if
         api_addr->af = ADDRESS_IP6;
         memcpy(api_addr->un.ip6, &ip6->sin6_addr.s6_addr, sizeof(api_addr->un.ip6));
     } else {
+            release_index(context);
             VPP_UNLOCK();
             return -EINVAL;
     }
@@ -7543,6 +7566,7 @@ int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, u32 *sw_if
         api_addr->af = ADDRESS_IP6;
         memcpy(api_addr->un.ip6, &ip6->sin6_addr.s6_addr, sizeof(api_addr->un.ip6));
     } else {
+            release_index(context);
             VPP_UNLOCK();
             return -EINVAL;
     }
@@ -7568,10 +7592,11 @@ int vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, u32 *sw_if
         mp->decap_next_index = htonl(dni);
     }
 
+    mp->context = context;
+
     S (mp);
     WR (ret);
-    //reply handler needs to set vam->sw_if_index from reply msg
-    *sw_if_index = vam->sw_if_index;
+    ret = finish_tagged_request(context, ret);
 
     ret = vpp_normalize_ret(ret, !is_add, __func__);
 

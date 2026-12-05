@@ -138,10 +138,12 @@ namespace saivs
                 _In_ sai_object_id_t nexthop_oid) const;
 
         // Whether a VXLAN tunnel with a key a tunnel add failed on went since
-        // the last call. If so, forgets the keys: what still fails on one
-        // when tried again waits for it again. Each call starts a new request
-        // or retry pass for the keys tunnels take.
-        bool take_vxlan_key_retry();
+        // the last call, and may_retry. If both, forgets the keys: what still
+        // fails on one when tried again waits for it again. If only the
+        // first, the retry stays due. Each call starts a new request or retry
+        // pass for the keys tunnels take.
+        bool take_vxlan_key_retry(
+            _In_ bool may_retry = true);
 
         // Install the decap terms and the decapsulation of next hops whose
         // tunnel adds failed on a key, each decap mapper once. Each is
@@ -530,10 +532,20 @@ namespace saivs
             _In_ uint32_t vni,
             _In_ uint16_t port);
 
-        // The keys a tunnel of req takes: its own and, if decap_any, that of
-        // its source-independent decap entry
-        static std::vector<VxlanVppKey> vxlan_vpp_keys(
-            _In_ const vpp_vxlan_tunnel_t& req);
+        // The key of the source-independent decap entry of a decap_any tunnel
+        // from local with vni on the UDP port
+        static VxlanVppKey vxlan_decap_any_key(
+            _In_ const vpp_ip_addr_t& local,
+            _In_ uint32_t vni,
+            _In_ uint16_t port);
+
+        // Whether a decap_any tunnel VPP has for a next hop or a decap term,
+        // other than the one with sw_if_index, has the key of the
+        // source-independent decap entry of req's: VPP hands the entry from
+        // one to the other when either comes or goes.
+        bool decap_any_entry_shared(
+            _In_ const vpp_vxlan_tunnel_t& req,
+            _In_ uint32_t sw_if_index) const;
 
         // A tunnel add that failed on the key a tunnel of req has waits for it
         void want_vxlan_key(
@@ -546,6 +558,15 @@ namespace saivs
             _In_ const VxlanVppKey& key);
         void note_vxlan_key_freed(
             _In_ const VxlanVppKey& key);
+
+        // The tunnel of req with sw_if_index came or went: its key, and that
+        // of its source-independent decap entry unless another tunnel has it
+        void note_vxlan_keys_added(
+            _In_ const vpp_vxlan_tunnel_t& req,
+            _In_ uint32_t sw_if_index);
+        void note_vxlan_keys_freed(
+            _In_ const vpp_vxlan_tunnel_t& req,
+            _In_ uint32_t sw_if_index);
 
         // The keys tunnel adds failed on, whether a tunnel with one went, and
         // the keys tunnels took in this request or retry pass. A recreate

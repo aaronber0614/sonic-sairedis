@@ -1615,12 +1615,13 @@ void SwitchVpp::serviceVxlanKeyRetry()
     // VXLAN tunnel key may now get it. Each part skips what is installed.
     // A request made inside another leaves it to the outer one. A retry
     // that frees a key another waits for goes again, a bounded number of
-    // times; what is left waits for the next request.
+    // times; what is left waits for the next request. The last call ends
+    // the last pass, whether or not it goes again.
     if (VppTransaction::current().active())
     {
         return;
     }
-    for (int pass = 0; pass < 4 && m_tunnel_mgr.take_vxlan_key_retry(); pass++)
+    for (int pass = 0; m_tunnel_mgr.take_vxlan_key_retry(pass < 4); pass++)
     {
         m_tunnel_mgr.retry_vxlan_decaps();
         resyncBridgePortProtections();
