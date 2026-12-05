@@ -607,6 +607,13 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
         return SAI_STATUS_FAILURE;
     }
 
+    // Refused before the tunnel goes, so that it stays as it is
+    if (decap_any &&
+        decap_any_would_replace_held_key(entry.req.src_address, entry.req.vni,
+                                         entry.req.dst_port)) {
+        return SAI_STATUS_FAILURE;
+    }
+
     const uint32_t old_sw_if_index = entry.tunnel_data.sw_if_index;
     const bool old_decap_any = entry.req.decap_any;
 
@@ -1095,9 +1102,10 @@ TunnelManager::acquire_shared_vxlan_encap(
                             sai_serialize_object_id(nexthop_oid).c_str(),
                             l2_data.sw_if_index, req.vni);
         } else {
-            sai_status_t create_status = create_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data());
-            if (create_status != SAI_STATUS_SUCCESS) {
-                if (create_status != SAI_STATUS_ITEM_ALREADY_EXISTS) {
+            bool vpp_may_hold = false;
+            if (create_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data(),
+                                       &vpp_may_hold) != SAI_STATUS_SUCCESS) {
+                if (vpp_may_hold) {
                     remove_vxlan_tunnel_after_failed_add(src_ip, dst_ip, req);
                 }
                 return SAI_STATUS_FAILURE;
@@ -1517,9 +1525,10 @@ TunnelManager::acquire_protection_vxlan_tunnel(
 
         // The neighbor and the interface MAC are for a route next hop that
         // later shares the tunnel; the protection node does not use them.
-        sai_status_t create_status = create_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data());
-        if (create_status != SAI_STATUS_SUCCESS) {
-            if (create_status != SAI_STATUS_ITEM_ALREADY_EXISTS) {
+        bool vpp_may_hold = false;
+        if (create_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data(),
+                                   &vpp_may_hold) != SAI_STATUS_SUCCESS) {
+            if (vpp_may_hold) {
                 remove_vxlan_tunnel_after_failed_add(src_ip, dst_ip, req);
             }
             return SAI_STATUS_FAILURE;
@@ -1706,12 +1715,27 @@ TunnelManager::remove_tunnel_encap_nexthop(
     return tunnel_encap_nexthop_action(tunnel_nh_obj.get(), Action::DELETE);
 }
 
+static bool
+vxlan_remote_unusable(_In_ const vpp_ip_addr_t& remote)
+{
+    SWSS_LOG_ENTER();
+
+    if (remote.sa_family == AF_INET6) {
+        const uint8_t* a = remote.addr.ip6.sin6_addr.s6_addr;
+        static const uint8_t unspecified[16] = {};
+        return a[0] == 0xff || memcmp(a, unspecified, sizeof(unspecified)) == 0;
+    }
+    const uint32_t a = ntohl(remote.addr.ip4.sin_addr.s_addr);
+    return a == 0 || (a & 0xF0000000u) == 0xE0000000u;
+}
+
 sai_status_t
 TunnelManager::create_vpp_vxlan_encap(
                     _In_  vpp_vxlan_tunnel_t& req,
                     _Out_ TunnelVPPData& tunnel_data,
                     _In_  bool skip_neighbor,
-                    _In_  const uint8_t* inner_dst_mac)
+                    _In_  const uint8_t* inner_dst_mac,
+                    _Out_ bool* vpp_may_hold)
 {
     SWSS_LOG_ENTER();
 
@@ -1724,6 +1748,26 @@ TunnelManager::create_vpp_vxlan_encap(
         std::copy(inner_dst_mac, inner_dst_mac + dst_mac.size(), dst_mac.begin());
     }
     std::array<uint8_t, 6>      local_mac = {};
+    bool                        may_hold = false;
+    if (!vpp_may_hold) {
+        vpp_may_hold = &may_hold;
+    }
+    *vpp_may_hold = false;
+
+    // VPP keys an IPv4 tunnel to 0.0.0.0 like the source-independent decap
+    // entry of a decap_any tunnel, and a multicast one by its group alone,
+    // which vxlan_tunnel_key_held does not model: neither is a VTEP
+    if (vxlan_remote_unusable(req.dst_address)) {
+        vpp_ip_addr_t_to_string(&req.dst_address, dst_ip_str, INET6_ADDRSTRLEN);
+        SWSS_LOG_ERROR("Remote VTEP %s for VNI %u is unspecified or multicast",
+                       dst_ip_str, req.vni);
+        return SAI_STATUS_INVALID_PARAMETER;
+    }
+
+    if (req.decap_any &&
+        decap_any_would_replace_held_key(req.src_address, req.vni, req.dst_port)) {
+        return SAI_STATUS_ITEM_ALREADY_EXISTS;
+    }
 
     if (!skip_neighbor) {
         sai_status_t status = get_vxlan_inner_src_mac(
@@ -1741,10 +1785,12 @@ TunnelManager::create_vpp_vxlan_encap(
             req.vni, sw_if_index, vpp_status);
     if (vpp_status == VPP_VXLAN_TUNNEL_EXIST) {
         SWSS_LOG_ERROR("Failed to create vxlan tunnel: VPP has one with its key");
+        m_vxlan_key_wanted = true;
         return SAI_STATUS_ITEM_ALREADY_EXISTS;
     }
     if (vpp_status != 0) {
         SWSS_LOG_ERROR("Failed to create vxlan tunnel");
+        *vpp_may_hold = true;
         return SAI_STATUS_FAILURE;
     }
     tunnel_data.sw_if_index = sw_if_index;
@@ -1762,7 +1808,7 @@ TunnelManager::create_vpp_vxlan_encap(
         if (neighbor_status != 0) {
             SWSS_LOG_ERROR("Failed to set inner destination MAC on VXLAN tunnel sw_if %u",
                            sw_if_index);
-            vpp_vxlan_tunnel_add_del(&req, 0, &sw_if_index);
+            *vpp_may_hold = vpp_vxlan_tunnel_add_del(&req, 0, &sw_if_index) != 0;
             return SAI_STATUS_FAILURE;
         }
         // VPP uses the tunnel interface MAC as the inner Ethernet source.
@@ -1777,7 +1823,7 @@ TunnelManager::create_vpp_vxlan_encap(
                 ip4_nbr_add_del(NULL, sw_if_index, &req.dst_address.addr.ip4, false,
                                 true, dst_mac.data(), 0);
             }
-            vpp_vxlan_tunnel_add_del(&req, 0, &sw_if_index);
+            *vpp_may_hold = vpp_vxlan_tunnel_add_del(&req, 0, &sw_if_index) != 0;
             return SAI_STATUS_FAILURE;
         }
         tunnel_data.encap_router_mac = local_mac;
@@ -1839,6 +1885,7 @@ TunnelManager::remove_vpp_vxlan_encap(
         }
         return SAI_STATUS_FAILURE;
     }
+    m_vxlan_key_freed = true;
     return SAI_STATUS_SUCCESS;
 }
 sai_status_t
@@ -4019,7 +4066,8 @@ TunnelManager::vxlan_tunnel_key_held(
     _In_ const sai_ip_address_t& src_ip,
     _In_ const sai_ip_address_t& dst_ip,
     _In_ uint32_t vni,
-    _In_ uint16_t port) const
+    _In_ uint16_t port,
+    _In_ bool exact_only) const
 {
     SWSS_LOG_ENTER();
 
@@ -4033,7 +4081,7 @@ TunnelManager::vxlan_tunnel_key_held(
 
     // VPP keys the source-independent decap entry of an IPv6 decap_any
     // tunnel like a tunnel to its local address
-    if (!with_src) {
+    if (!with_src && !exact_only) {
         for (const auto& kv : m_shared_encap_tunnels) {
             if (kv.first.vni == vni && kv.first.src == key.dst && kv.second.req.decap_any &&
                 kv.second.req.dst_port == port) {
@@ -4079,12 +4127,86 @@ TunnelManager::vxlan_tunnel_key_held(
                 return true;
             }
             // a term is decap_any
-            if (!with_src && term_key.src == key.dst) {
+            if (!with_src && !exact_only && term_key.src == key.dst) {
                 return true;
             }
         }
     }
     return false;
+}
+
+bool
+TunnelManager::take_vxlan_key_retry()
+{
+    SWSS_LOG_ENTER();
+
+    // A tunnel that went before the add failed did not hold its key
+    const bool due = m_vxlan_key_wanted && m_vxlan_key_freed;
+    m_vxlan_key_freed = false;
+    if (due) {
+        m_vxlan_key_wanted = false;
+    }
+    return due;
+}
+
+void
+TunnelManager::retry_vxlan_decaps()
+{
+    SWSS_LOG_ENTER();
+
+    std::vector<sai_object_id_t> tunnels;
+    auto& objects = m_switch_db->m_objectHash;
+    auto tunnel_objs = objects.find(SAI_OBJECT_TYPE_TUNNEL);
+    if (tunnel_objs != objects.end()) {
+        for (const auto& kv : tunnel_objs->second) {
+            sai_object_id_t oid;
+            sai_deserialize_object_id(kv.first, oid);
+            tunnels.push_back(oid);
+        }
+    }
+    for (auto oid : tunnels) {
+        handle_l3_vxlan_tunnel_create(oid);
+    }
+
+    std::set<L2TunnelKey> keys;
+    for (const auto& nh_pair : m_tunnel_encap_nexthop_map) {
+        for (const auto& entry : nh_pair.second) {
+            if (entry.any_vrf && !entry.has_decap) {
+                keys.insert(entry.key);
+            }
+        }
+    }
+    for (const auto& key : keys) {
+        install_nexthop_vxlan_decap_for_key(key);
+    }
+}
+
+bool
+TunnelManager::decap_any_would_replace_held_key(
+    _In_ const vpp_ip_addr_t& local,
+    _In_ uint32_t vni,
+    _In_ uint16_t port)
+{
+    SWSS_LOG_ENTER();
+
+    if (local.sa_family != AF_INET6) {
+        return false;
+    }
+    vpp_ip_addr_t local_nc = local;
+    sai_ip_address_t local_ip;
+    vpp_ip_addr_t_to_sai_ip_address_t(local_nc, local_ip);
+    // Another decap_any tunnel from local has the same entry, which VPP
+    // hands to the one that remains when either goes
+    if (!vxlan_tunnel_key_held(local_ip, local_ip, vni, port, /*exact_only=*/true)) {
+        return false;
+    }
+    char local_str[INET6_ADDRSTRLEN];
+    vpp_ip_addr_t_to_string(&local_nc, local_str, sizeof(local_str));
+    SWSS_LOG_ERROR("A VXLAN tunnel to %s VNI %u port %u has the key of the "
+                   "source-independent decap entry of a tunnel from it",
+                   local_str, vni, port);
+    m_vxlan_key_wanted = true;
+    return true;
 }
 
 void
@@ -4138,6 +4260,18 @@ TunnelManager::create_vxlan_decap_term(
         uint32_t owner_if = 0;
         if (vpp_sw_interface_find_by_ip(&probe_ip, 0, &owner_if) == 0) {
             is_local_vtep = true;
+        }
+    }
+
+    // Before an ID is taken: install_l3_vxlan_decap_terms would try again
+    // on ITEM_ALREADY_EXISTS, and the ID would stay out of use
+    {
+        vpp_ip_addr_t src_addr;
+        sai_ip_address_t vtep_nc = vtep_ip;
+
+        sai_ip_address_t_to_vpp_ip_addr_t(vtep_nc, src_addr);
+        if (decap_any_would_replace_held_key(src_addr, vni, m_vxlan_port)) {
+            return SAI_STATUS_FAILURE;
         }
     }
 

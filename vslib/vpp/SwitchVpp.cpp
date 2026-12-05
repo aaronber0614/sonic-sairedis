@@ -1607,6 +1607,20 @@ void SwitchVpp::staticMacEventCb(const vpp_mac_event_t *evs, uint32_t n, void *c
         self->m_fdbAgingWakeFn();
 }
 
+void SwitchVpp::serviceVxlanKeyRetry()
+{
+    SWSS_LOG_ENTER();
+
+    // Not part of the request, so after its transaction: what failed on a
+    // VXLAN tunnel key may now get it. Each part skips what is installed.
+    // A request made inside another leaves it to the outer one.
+    if (!VppTransaction::current().active() && m_tunnel_mgr.take_vxlan_key_retry())
+    {
+        m_tunnel_mgr.retry_vxlan_decaps();
+        resyncBridgePortProtections();
+    }
+}
+
 sai_status_t SwitchVpp::create(
         _In_ sai_object_type_t object_type,
         _In_ const std::string &serializedObjectId,
@@ -1619,19 +1633,25 @@ sai_status_t SwitchVpp::create(
     // not part of the request, so outside its transaction
     serviceDeferredOperStatusResync();
 
-    TxnScope scope;
+    sai_status_t status;
 
-    sai_status_t status = create_dispatch(object_type, serializedObjectId, switch_id, attr_count, attr_list);
+    {
+        TxnScope scope;
 
-    if (status == SAI_STATUS_SUCCESS)
-    {
-        scope.commit();
+        status = create_dispatch(object_type, serializedObjectId, switch_id, attr_count, attr_list);
+
+        if (status == SAI_STATUS_SUCCESS)
+        {
+            scope.commit();
+        }
+        else if (scope.rollback() != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Incomplete VPP cleanup after failed create of %s",
+                    serializedObjectId.c_str());
+        }
     }
-    else if (scope.rollback() != SAI_STATUS_SUCCESS)
-    {
-        SWSS_LOG_ERROR("Incomplete VPP cleanup after failed create of %s",
-                serializedObjectId.c_str());
-    }
+
+    serviceVxlanKeyRetry();
 
     return status;
 }
@@ -2287,19 +2307,25 @@ sai_status_t SwitchVpp::remove(
     // not part of the request, so outside its transaction
     serviceDeferredOperStatusResync();
 
-    TxnScope scope;
+    sai_status_t status;
 
-    sai_status_t status = remove_dispatch(object_type, serializedObjectId);
+    {
+        TxnScope scope;
 
-    if (status == SAI_STATUS_SUCCESS)
-    {
-        scope.commit();
+        status = remove_dispatch(object_type, serializedObjectId);
+
+        if (status == SAI_STATUS_SUCCESS)
+        {
+            scope.commit();
+        }
+        else if (scope.rollback() != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Incomplete VPP cleanup after failed remove of %s",
+                    serializedObjectId.c_str());
+        }
     }
-    else if (scope.rollback() != SAI_STATUS_SUCCESS)
-    {
-        SWSS_LOG_ERROR("Incomplete VPP cleanup after failed remove of %s",
-                serializedObjectId.c_str());
-    }
+
+    serviceVxlanKeyRetry();
 
     return status;
 }
@@ -2901,19 +2927,25 @@ sai_status_t SwitchVpp::set(
     // not part of the request, so outside its transaction
     serviceDeferredOperStatusResync();
 
-    TxnScope scope;
+    sai_status_t status;
 
-    sai_status_t status = set_dispatch(objectType, serializedObjectId, attr);
+    {
+        TxnScope scope;
 
-    if (status == SAI_STATUS_SUCCESS)
-    {
-        scope.commit();
+        status = set_dispatch(objectType, serializedObjectId, attr);
+
+        if (status == SAI_STATUS_SUCCESS)
+        {
+            scope.commit();
+        }
+        else if (scope.rollback() != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Incomplete VPP cleanup after failed set of %s",
+                    serializedObjectId.c_str());
+        }
     }
-    else if (scope.rollback() != SAI_STATUS_SUCCESS)
-    {
-        SWSS_LOG_ERROR("Incomplete VPP cleanup after failed set of %s",
-                serializedObjectId.c_str());
-    }
+
+    serviceVxlanKeyRetry();
 
     return status;
 }

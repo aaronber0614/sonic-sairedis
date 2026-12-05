@@ -2044,6 +2044,11 @@ namespace saivs
             // only flags that a resync is due, and it runs under m_apimutex.
             void serviceDeferredOperStatusResync();
 
+            // After a request: when a VXLAN tunnel went while an add failed
+            // on its key, install again the decap terms, next hop decaps and
+            // bridge port protections that failed on one
+            void serviceVxlanKeyRetry();
+
             void startVppEventsThread();
 
         private: // VPP

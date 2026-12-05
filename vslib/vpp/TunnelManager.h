@@ -137,6 +137,14 @@ namespace saivs
         bool nexthop_has_vxlan_decap(
                 _In_ sai_object_id_t nexthop_oid) const;
 
+        // Whether a VXLAN tunnel went while a tunnel add failed on a key held
+        // here or in VPP, which the tunnel may have held. Clears what it reads.
+        bool take_vxlan_key_retry();
+
+        // Install the decap terms and the decapsulation of next hops whose
+        // tunnel adds failed on a key. Each is skipped where it is installed.
+        void retry_vxlan_decaps();
+
         /**
          * @brief Get the tunnel interface index based on the given nexthop OID.
          *
@@ -489,12 +497,27 @@ namespace saivs
         // has the key VPP gives a tunnel from src_ip to dst_ip with vni on
         // the UDP port: VPP's IPv4 key has the local address, its IPv6 key
         // does not. An IPv6 decap_any tunnel also has the key of a tunnel to
-        // its local address, that of its source-independent decap entry.
+        // its local address, that of its source-independent decap entry,
+        // unless exact_only.
         bool vxlan_tunnel_key_held(
             _In_ const sai_ip_address_t& src_ip,
             _In_ const sai_ip_address_t& dst_ip,
             _In_ uint32_t vni,
-            _In_ uint16_t port) const;
+            _In_ uint16_t port,
+            _In_ bool exact_only = false) const;
+
+        // Whether the source-independent decap entry of an IPv6 decap_any
+        // tunnel from local would take the key of a tunnel held here to
+        // local: VPP adds that entry over the tunnel's, and deleting either
+        // tunnel would then delete the other's. Logs and marks a retry due.
+        bool decap_any_would_replace_held_key(
+            _In_ const vpp_ip_addr_t& local,
+            _In_ uint32_t vni,
+            _In_ uint16_t port);
+
+        // A tunnel add failed on a key, and a tunnel that held one went
+        bool m_vxlan_key_wanted = false;
+        bool m_vxlan_key_freed = false;
 
         // After a failed add of a tunnel no next hop, L2VNI or term holds,
         // delete the tunnel by its key: VPP may have created it if only the
@@ -635,11 +658,14 @@ namespace saivs
          *         when VPP already has a tunnel with the key of req, and
          *         created nothing; another error status on other failures.
          */
+        // On failure, *vpp_may_hold says whether VPP may have the tunnel: its
+        // add reply was lost, or the delete after a later step failed
         sai_status_t create_vpp_vxlan_encap(
                         _In_  vpp_vxlan_tunnel_t& req,
                         _Out_ TunnelVPPData& tunnel_data,
                         _In_  bool skip_neighbor = false,
-                        _In_  const uint8_t* inner_dst_mac = nullptr);
+                        _In_  const uint8_t* inner_dst_mac = nullptr,
+                        _Out_ bool* vpp_may_hold = nullptr);
 
         /**
          * @brief Remove VPP VXLAN tunnel encapsulation.
