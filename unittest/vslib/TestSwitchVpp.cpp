@@ -453,17 +453,11 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
     }
     if (mock.modelVxlanTunnelKeys)
     {
-        // patch 0017's source-independent key; an IPv6 one cannot be the key
-        // of a tunnel, as the IPv4 one is
-        auto wildcardOf = [](const std::string& local, uint32_t vni) {
-            SWSS_LOG_ENTER();
-            return local + (local.find(':') != std::string::npos ? "|*|" : "|0.0.0.0|") +
-                   std::to_string(vni);
-        };
+        const std::string vppKey = VppMock::vxlanTunnelKey(src, dst, tunnel->vni);
 
         if (is_add)
         {
-            if (mock.vxlanTunnelKeys.count(key))
+            if (mock.vxlanTunnelKeys.count(vppKey))
             {
                 mock.refusedVxlanTunnelAdds++;
                 return -75; // VNET_API_ERROR_TUNNEL_EXIST
@@ -472,10 +466,10 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
             g_vxlanTunnelDst[*sw_if_index] = dst;
             g_vxlanTunnelDecapAny[*sw_if_index] = tunnel->decap_any;
             mock.vxlanTunnels[*sw_if_index] = {src, dst, tunnel->vni, tunnel->decap_any};
-            mock.vxlanTunnelKeys[key] = *sw_if_index;
+            mock.vxlanTunnelKeys[vppKey] = *sw_if_index;
             if (tunnel->decap_any)
             {
-                mock.vxlanTunnelKeys[wildcardOf(src, tunnel->vni)] = *sw_if_index;
+                mock.vxlanTunnelKeys[VppMock::vxlanWildcardKey(src, tunnel->vni)] = *sw_if_index;
             }
         }
         else
@@ -484,7 +478,7 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
             {
                 return mock.vxlanTunnelDelResult;
             }
-            auto key_it = mock.vxlanTunnelKeys.find(key);
+            auto key_it = mock.vxlanTunnelKeys.find(vppKey);
             if (key_it == mock.vxlanTunnelKeys.end())
             {
                 return -6; // VNET_API_ERROR_NO_SUCH_ENTRY
@@ -498,7 +492,7 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
                 mock.vxlanTunnels.erase(t_it);
                 if (t.decapAny)
                 {
-                    const std::string wildcard = wildcardOf(t.src, t.vni);
+                    const std::string wildcard = VppMock::vxlanWildcardKey(t.src, t.vni);
                     mock.vxlanTunnelKeys.erase(wildcard);
                     for (const auto& kv : mock.vxlanTunnels)
                     {
@@ -5196,6 +5190,111 @@ TEST_F(SwitchVppTunnelNexthop, RemovingDecapTermKeepsADecapAnyNexthopTunnelOfIts
 }
 
 /*
+ * VPP keys an IPv6 VXLAN tunnel on its remote address and VNI only, so the
+ * placeholder remote of an IPv6 decap term must be one no peer can have:
+ * 2001:db8:1:2:100::1, which the term of 2001:db8:1:2::1 had, made VPP
+ * refuse the EVPN tunnel to that peer. The terms of two VTEPs for one VNI
+ * need different placeholders too.
+ */
+TEST_F(SwitchVppTunnelNexthop, Ipv6DecapTermsLeaveEveryPeerAddressFree)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    const char *vteps[] = { "2001:db8:1:2::1", "2001:db8:1:2::2" };
+    sai_object_id_t v6Tunnels[2];
+
+    for (int i = 0; i < 2; i++)
+    {
+        sai_attribute_t tattrs[4];
+
+        v6Tunnels[i] = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL, m_switchId);
+        tattrs[0].id = SAI_TUNNEL_ATTR_TYPE;
+        tattrs[0].value.s32 = SAI_TUNNEL_TYPE_VXLAN;
+        tattrs[1].id = SAI_TUNNEL_ATTR_ENCAP_SRC_IP;
+        tattrs[1].value.ipaddr.addr_family = SAI_IP_ADDR_FAMILY_IPV6;
+        ASSERT_EQ(1, inet_pton(AF_INET6, vteps[i], tattrs[1].value.ipaddr.addr.ip6));
+        tattrs[2].id = SAI_TUNNEL_ATTR_ENCAP_MAPPERS;
+        tattrs[2].value.objlist.count = 1;
+        tattrs[2].value.objlist.list = &m_encapMap;
+        tattrs[3].id = SAI_TUNNEL_ATTR_DECAP_MAPPERS;
+        tattrs[3].value.objlist.count = 1;
+        tattrs[3].value.objlist.list = &m_decapMap;
+        ASSERT_EQ(SAI_STATUS_SUCCESS,
+                m_sw->create_internal(SAI_OBJECT_TYPE_TUNNEL, sai_serialize_object_id(v6Tunnels[i]), m_switchId, 4, tattrs));
+    }
+
+    sai_object_id_t decapEntry = SAI_NULL_OBJECT_ID;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &decapEntry));
+
+    uint32_t terms[2] = { ~0u, ~0u };
+
+    for (const auto& kv: vppMock().vxlanTunnels)
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            if (kv.second.src == vteps[i])
+            {
+                terms[i] = kv.first;
+            }
+        }
+    }
+    ASSERT_NE(~0u, terms[0]);
+    ASSERT_NE(~0u, terms[1]);
+    EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
+
+    for (int i = 0; i < 2; i++)
+    {
+        // the discard-only prefix 100::/64
+        in6_addr dst;
+        const uint8_t prefix[8] = { 0x01 };
+
+        ASSERT_EQ(1, inet_pton(AF_INET6, vppMock().vxlanTunnels.at(terms[i]).dst.c_str(), &dst));
+        EXPECT_EQ(0, memcmp(dst.s6_addr, prefix, sizeof(prefix))) << vppMock().vxlanTunnels.at(terms[i]).dst;
+        EXPECT_EQ(terms[i], vppMock().vxlanDecapLookup(vteps[i], "2001:db8:9::9", 2000));
+    }
+    EXPECT_NE(vppMock().vxlanTunnels.at(terms[0]).dst, vppMock().vxlanTunnels.at(terms[1]).dst);
+
+    sai_object_id_t nh = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_NEXT_HOP, m_switchId);
+    sai_attribute_t attrs[5];
+
+    attrs[0].id = SAI_NEXT_HOP_ATTR_TYPE;
+    attrs[0].value.s32 = SAI_NEXT_HOP_TYPE_TUNNEL_ENCAP;
+    attrs[1].id = SAI_NEXT_HOP_ATTR_IP;
+    attrs[1].value.ipaddr.addr_family = SAI_IP_ADDR_FAMILY_IPV6;
+    ASSERT_EQ(1, inet_pton(AF_INET6, "2001:db8:1:2:100::1", attrs[1].value.ipaddr.addr.ip6));
+    attrs[2].id = SAI_NEXT_HOP_ATTR_TUNNEL_ID;
+    attrs[2].value.oid = v6Tunnels[0];
+    attrs[3].id = SAI_NEXT_HOP_ATTR_TUNNEL_VNI;
+    attrs[3].value.u32 = 2000;
+    attrs[4].id = SAI_NEXT_HOP_ATTR_TUNNEL_MAC;
+    memcpy(attrs[4].value.mac, REMOTE_ROUTER_MAC, sizeof(sai_mac_t));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->create(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh), m_switchId, 5, attrs));
+
+    uint32_t nhTunnel = vxlanTunnelTo("2001:db8:1:2:100::1");
+
+    ASSERT_NE(~0u, nhTunnel);
+    EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
+    EXPECT_EQ(nhTunnel, vppMock().vxlanDecapLookup(vteps[0], "2001:db8:1:2:100::1", 2000));
+
+    vppMock().deletedVxlanTunnels.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
+    EXPECT_EQ(std::vector<uint32_t>{nhTunnel}, vppMock().deletedVxlanTunnels);
+
+    vppMock().deletedVxlanTunnels.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(decapEntry)));
+    for (int i = 0; i < 2; i++)
+    {
+        EXPECT_EQ(0u, vppMock().vxlanTunnels.count(terms[i]));
+        EXPECT_EQ(~0u, vppMock().vxlanDecapLookup(vteps[i], "2001:db8:9::9", 2000));
+    }
+}
+
+/*
  * VPP has one tunnel per (local VTEP, remote VTEP, VNI). When orchagent
  * takes the VRF off an L3VNI that routes still use, and maps the VNI back to
  * its VLAN, the VLAN's tunnel to the remote VTEP is the one the route next
@@ -9064,6 +9163,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, LostTunnelJoinReplyTakesTheTunnelOutAga
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
 
     vppMock().calls.clear();
+    vppMock().bdDeletes.clear();
     vppMock().joinByIndexReplyLost = true;
 
     EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
@@ -9083,7 +9183,13 @@ TEST_F(SwitchVppBridgePortProtectionVpp, LostTunnelJoinReplyTakesTheTunnelOutAga
                c.name == joined->name && c.id == id;
     });
 
-    EXPECT_NE(calls.end(), left);
+    ASSERT_NE(calls.end(), left);
+
+    auto deleted = std::find_if(vppMock().bdDeletes.begin(), vppMock().bdDeletes.end(),
+            [&](const std::pair<uint32_t, size_t>& d) { return d.first == id; });
+
+    ASSERT_NE(vppMock().bdDeletes.end(), deleted);
+    EXPECT_LT(static_cast<size_t>(left - calls.begin()), deleted->second);
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
     EXPECT_EQ(id, vppCallsTo("create_bvi_interface").back().id);
@@ -9192,9 +9298,11 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RestoredDecapTakesAnotherIdThanABviLeft
 /*
  * The decap terms of L3VNI map entries take their bridge domain IDs from the
  * pool of the protection decaps, so a term that fails or goes with its BVI
- * possibly left in VPP keeps the ID out of use too. VPP here creates the
- * BVI of a term whose reply is lost; refuses to bind the VRF of a term and
- * then to delete its BVI; and refuses to delete the BVI of a term that goes.
+ * or bridge domain possibly left in VPP keeps the ID out of use too. VPP
+ * here creates the BVI of a term whose reply is lost; refuses to bind the
+ * VRF of a term and then to delete its BVI; refuses to delete the BVI of a
+ * term that goes; refuses to bind the VRF of a term and then to delete its
+ * bridge domain; and refuses to delete the bridge domain of a term that goes.
  * Protection takes another ID each time, at its first attempt.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, FailedDecapTermKeepsTheIdOutOfProtection)
@@ -9205,7 +9313,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedDecapTermKeepsTheIdOutOfProtectio
 
     std::set<uint32_t> left;
 
-    for (int failure = 0; failure < 3; ++failure)
+    for (int failure = 0; failure < 5; ++failure)
     {
         sai_object_id_t entry = SAI_NULL_OBJECT_ID;
 
@@ -9217,6 +9325,11 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedDecapTermKeepsTheIdOutOfProtectio
         {
             vppMock().setVrfResult = -1;
             vppMock().deleteResult = -1;
+        }
+        else if (failure == 3)
+        {
+            vppMock().setVrfResult = -1;
+            vppMock().bdDelResult = -1;
         }
 
         const size_t creates = vppCallsTo("create_bvi_interface").size();
@@ -9236,10 +9349,19 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedDecapTermKeepsTheIdOutOfProtectio
             ASSERT_EQ(SAI_STATUS_SUCCESS,
                     m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sid(entry)));
         }
+        else if (failure == 4)
+        {
+            vppMock().bdDelResult = -1;
+
+            ASSERT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sid(entry)));
+        }
 
         vppMock().deleteResult = 0;
+        vppMock().bdDelResult = 0;
 
-        EXPECT_EQ(1u, vppMock().interfaces.count("bvi" + std::to_string(id)));
+        // the BVI is left only where VPP refused to delete it
+        EXPECT_EQ(failure < 3 ? 1u : 0u, vppMock().interfaces.count("bvi" + std::to_string(id)));
 
         left.insert(id);
 
@@ -9248,6 +9370,86 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedDecapTermKeepsTheIdOutOfProtectio
         EXPECT_EQ(0u, left.count(vppCallsTo("create_bvi_interface").back().id));
         ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
     }
+}
+
+/*
+ * A decap term whose tunnel may have joined the bridge domain, its reply
+ * lost, deletes the tunnel, which takes it out of the bridge domain, before
+ * deleting the bridge domain, and the ID goes back.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, LostTunnelJoinReplyDeletesTheTermTunnelFirst)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    vppMock().calls.clear();
+    vppMock().bdDeletes.clear();
+    vppMock().joinByIndexReplyLost = true;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+
+    vppMock().joinByIndexReplyLost = false;
+
+    const uint32_t id = vppCallsTo("create_bvi_interface").back().id;
+    const auto& calls = vppMock().calls;
+    auto joined = std::find_if(calls.begin(), calls.end(), [&](const VppCall& c) {
+        return c.api == "set_sw_interface_l2_bridge_shg_by_index" && c.flag && c.id == id;
+    });
+
+    ASSERT_NE(calls.end(), joined);
+
+    auto removed = std::find_if(joined, calls.end(), [&](const VppCall& c) {
+        return c.api == "vpp_vxlan_tunnel_add_del" && !c.flag && c.id == 2000;
+    });
+
+    ASSERT_NE(calls.end(), removed);
+
+    auto deleted = std::find_if(vppMock().bdDeletes.begin(), vppMock().bdDeletes.end(),
+            [&](const std::pair<uint32_t, size_t>& d) { return d.first == id; });
+
+    ASSERT_NE(vppMock().bdDeletes.end(), deleted);
+    EXPECT_LT(static_cast<size_t>(removed - calls.begin()), deleted->second);
+    EXPECT_EQ(0u, vppMock().interfaces.count("bvi" + std::to_string(id)));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(id, vppCallsTo("create_bvi_interface").back().id);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+}
+
+/*
+ * A decap term that fails before its BVI joins the bridge domain has no
+ * bridge domain to delete, so its ID goes back once the BVI is gone, even
+ * with VPP refusing to delete bridge domains.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, DecapTermFailingBeforeTheBridgeJoinGivesTheIdBack)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+    const uint32_t id = vppCallsTo("create_bvi_interface").back().id;
+    const std::string bvi = "bvi" + std::to_string(id);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+
+    vppMock().adminUpFailures.insert(bvi);
+    vppMock().bdDelResult = -1;
+    vppMock().bdDeletes.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+    ASSERT_EQ(id, vppCallsTo("create_bvi_interface").back().id);
+    EXPECT_EQ(0u, vppMock().interfaces.count(bvi));
+    EXPECT_TRUE(vppMock().bdDeletes.empty());
+
+    vppMock().adminUpFailures.clear();
+    vppMock().bdDelResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(id, vppCallsTo("create_bvi_interface").back().id);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
 }
 
 /*

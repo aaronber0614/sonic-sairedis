@@ -167,13 +167,26 @@ std::vector<VppCall> VppMock::callsTo(const std::string& api, const std::string&
 uint32_t VppMock::vxlanDecapLookup(const std::string& local, const std::string& remote, uint32_t vni) const
 {
     SWSS_LOG_ENTER();
-    const std::string suffix = "|" + std::to_string(vni);
-    auto it = vxlanTunnelKeys.find(local + "|" + remote + suffix);
+    auto it = vxlanTunnelKeys.find(vxlanTunnelKey(local, remote, vni));
     if (it == vxlanTunnelKeys.end())
     {
-        it = vxlanTunnelKeys.find(local + (local.find(':') != std::string::npos ? "|*" : "|0.0.0.0") + suffix);
+        it = vxlanTunnelKeys.find(vxlanWildcardKey(local, vni));
     }
     return it != vxlanTunnelKeys.end() ? it->second : ~0u;
+}
+
+std::string VppMock::vxlanTunnelKey(const std::string& local, const std::string& remote, uint32_t vni)
+{
+    SWSS_LOG_ENTER();
+    const bool ip6 = local.find(':') != std::string::npos;
+    return (ip6 ? std::string("*") : local) + "|" + remote + "|" + std::to_string(vni);
+}
+
+std::string VppMock::vxlanWildcardKey(const std::string& local, uint32_t vni)
+{
+    SWSS_LOG_ENTER();
+    const bool ip6 = local.find(':') != std::string::npos;
+    return vxlanTunnelKey(local, ip6 ? local : "0.0.0.0", vni);
 }
 
 const std::vector<vpp_pbh_rule_t>& VppMock::lastPbhRules() const
@@ -1066,6 +1079,10 @@ int __wrap_bridge_domain_get_member_count(uint32_t bd_id, uint32_t *member_count
 
 int __wrap_vpp_bridge_domain_add_del(uint32_t bridge_id, bool is_add) {
     SWSS_LOG_ENTER();
+    if (!is_add)
+    {
+        vppMock().bdDeletes.emplace_back(bridge_id, vppMock().calls.size());
+    }
     if (!is_add && vppMock().bdDelResult != 0)
     {
         return vppMock().bdDelResult;

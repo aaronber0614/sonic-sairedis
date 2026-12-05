@@ -152,6 +152,8 @@ struct VppMock
     int deleteResult = 0;
     // vpp_bridge_domain_add_del() result for a delete
     int bdDelResult = 0;
+    // each bridge domain delete asked for, with calls.size() at the time
+    std::vector<std::pair<uint32_t, size_t>> bdDeletes;
     // VPP creates the BVI but create_bvi_interface() times out on the reply
     bool bviCreateReplyLost = false;
     // VPP joins these interfaces to their bridge domain, creating it, but
@@ -290,12 +292,12 @@ struct VppMock
 
     /*
      * When true, vpp_vxlan_tunnel_add_del keeps VPP's VXLAN tunnel key table,
-     * "local|remote|VNI" -> sw_if_index. Patch 0017 also keys the
-     * source-independent entry of a decap_any tunnel there: for IPv4 with
-     * remote 0.0.0.0, the key of a tunnel to 0.0.0.0. An add whose key is
-     * there fails; a delete removes the tunnel its key leads to, which need
-     * not be the one asked for, and re-points the source-independent entry
-     * at another decap_any tunnel from the same local address and VNI.
+     * vxlanTunnelKey() -> sw_if_index. Patch 0017 also keys the
+     * source-independent entry of a decap_any tunnel there,
+     * vxlanWildcardKey(). An add whose key is there fails; a delete removes
+     * the tunnel its key leads to, which need not be the one asked for, and
+     * re-points the source-independent entry at another decap_any tunnel
+     * from the same local address and VNI.
      */
     bool modelVxlanTunnelKeys = false;
     struct VxlanTunnel
@@ -347,6 +349,19 @@ struct VppMock
      * else the source-independent entry. ~0u when neither is there.
      */
     uint32_t vxlanDecapLookup(const std::string& local, const std::string& remote, uint32_t vni) const;
+
+    /**
+     * @brief VPP's key of a VXLAN tunnel: "local|remote|VNI" for IPv4, and
+     * "*|remote|VNI" for IPv6, whose key has no local address.
+     */
+    static std::string vxlanTunnelKey(const std::string& local, const std::string& remote, uint32_t vni);
+
+    /**
+     * @brief Patch 0017's key of the source-independent entry of a decap_any
+     * tunnel: the key of a tunnel to 0.0.0.0 for IPv4, and of a tunnel to
+     * the local address for IPv6.
+     */
+    static std::string vxlanWildcardKey(const std::string& local, uint32_t vni);
 
     /**
      * @brief Rule set of the last vpp_pbh_table_add_replace() call, which is

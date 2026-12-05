@@ -19,6 +19,11 @@ static vpp_l2_protection_member_t sent_members[2];
 /* the context of an earlier request, whose late reply comes first */
 static uint32_t late_context = VPP_INVALID_CTX_INDEX;
 
+/* the last classifier table request put on the wire, and whether its reply is lost */
+static unsigned int classify_requests;
+static uint32_t classify_sent_context;
+static int classify_reply_lost;
+
 void *__real__hash_set3(void *v, uword key, void *value, void *old_value);
 void *__real__hash_unset(void *v, uword key, void *old_value);
 
@@ -87,7 +92,11 @@ int __wrap_vl_socket_client_write(void)
 int __wrap_vl_socket_client_read(int wait)
 {
     vl_api_create_subif_t *request = request_message;
-    assert(request != NULL);
+    if (request == NULL) {
+        /* WR() reads on for a reply that never comes */
+        assert(classify_reply_lost);
+        return -1;
+    }
     u16 msg_id = ntohs(request->_vl_msg_id);
     if (msg_id == (u16)(VL_API_SONIC_EXT_L2_PROTECTION_SET + sonic_ext_l2_prot_msg_id_base)) {
         vl_api_sonic_ext_l2_protection_set_t *set = request_message;
@@ -120,6 +129,21 @@ int __wrap_vl_socket_client_read(int wait)
         reply.context = del->context;
         reply.retval = htonl((uint32_t)reply_status);
         vl_api_sonic_ext_l2_protection_del_reply_t_handler(&reply);
+    } else if (msg_id == (u16)(VL_API_CLASSIFY_ADD_DEL_TABLE + classify_msg_id_base)) {
+        vl_api_classify_add_del_table_t *table = request_message;
+        vl_api_classify_add_del_table_reply_t reply = {0};
+        ++classify_requests;
+        classify_sent_context = table->context;
+        if (!classify_reply_lost) {
+            reply.context = late_context;
+            reply.new_table_index = htonl(0xdead);
+            vl_api_classify_add_del_table_reply_t_handler(&reply);
+            assert(!vat_main.result_ready);
+            reply.context = table->context;
+            reply.retval = htonl((uint32_t)reply_status);
+            reply.new_table_index = htonl(table->is_add ? 42 : ~0u);
+            vl_api_classify_add_del_table_reply_t_handler(&reply);
+        }
     } else if (msg_id == VL_API_CREATE_SUBIF) {
         vl_api_create_subif_reply_t reply = {0};
         reply.context = request->context;
@@ -281,6 +305,58 @@ static int test_protection_requests(void)
         vpp_sonic_ext_l2_protection_del(16) != -ENOTSUP || protection_requests != 6)
         return 27;
     reply_status = 0;
+
+    vec_free(socket.socket_tx_buffer);
+    vat_main.socket_client_main = NULL;
+    late_context = VPP_INVALID_CTX_INDEX;
+    return 0;
+}
+
+/*
+ * Classifier table create and delete put their tag on the wire: the late
+ * reply to one that timed out writes no table index and completes nothing,
+ * and each request's own reply completes it with VPP's result.
+ */
+static int test_classify_table_requests(void)
+{
+    socket_client_main_t socket = {0};
+    socket.socket_enable = 1;
+    vat_main.socket_client_main = &socket;
+    vpp_client_init = 1;
+    classify_msg_id_base = 3000;
+
+    const uint8_t mask[16] = { 0xff };
+    uint32_t timed_out = 7;
+
+    /* VPP's reply to a create is lost */
+    classify_reply_lost = 1;
+    if (vpp_classify_table_create(8, 4096, 0, 1, ~0u, 0, mask, sizeof(mask), &timed_out) != -99 ||
+        classify_requests != 1 || classify_sent_context == VPP_INVALID_CTX_INDEX ||
+        get_index_ptr(classify_sent_context) || timed_out != 7)
+        return 30;
+    classify_reply_lost = 0;
+
+    /* it comes while a delete is pending, and writes and completes nothing */
+    late_context = classify_sent_context;
+    reply_status = -3;
+    if (vpp_classify_table_delete(5) != -3 || classify_requests != 2 ||
+        classify_sent_context == late_context || get_index_ptr(classify_sent_context) ||
+        timed_out != 7)
+        return 31;
+
+    /* a delete times out, and its reply comes while a create is pending */
+    classify_reply_lost = 1;
+    if (vpp_classify_table_delete(5) != -99 || classify_requests != 3 ||
+        get_index_ptr(classify_sent_context))
+        return 32;
+    classify_reply_lost = 0;
+    late_context = classify_sent_context;
+
+    uint32_t table_index = ~0u;
+    reply_status = 0;
+    if (vpp_classify_table_create(8, 4096, 0, 1, ~0u, 0, mask, sizeof(mask), &table_index) != 0 ||
+        classify_requests != 4 || table_index != 42 || get_index_ptr(classify_sent_context))
+        return 33;
 
     vec_free(socket.socket_tx_buffer);
     vat_main.socket_client_main = NULL;
@@ -469,5 +545,8 @@ int main(void)
     int rc = test_subinterface_cache();
     if (rc)
         return rc;
-    return test_protection_requests();
+    rc = test_protection_requests();
+    if (rc)
+        return rc;
+    return test_classify_table_requests();
 }
