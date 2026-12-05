@@ -547,7 +547,7 @@ int __wrap_set_sw_interface_l2_bridge_by_index(uint32_t sw_if_index, uint32_t br
 
     // split horizon group 0
     vppMock().calls.push_back({"set_sw_interface_l2_bridge_shg_by_index", std::to_string(sw_if_index), bridge_id, 0, l2_enable});
-    return 0;
+    return l2_enable && vppMock().joinByIndexReplyLost ? -99 : 0;
 }
 
 int __wrap_set_sw_interface_l2_bridge_shg_by_index(uint32_t sw_if_index, uint32_t bridge_id, bool l2_enable, uint32_t port_type, uint8_t shg)
@@ -8903,8 +8903,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedDecapRestoreLeavesNoStaleBridgeDo
  * A decap that fails with its BVI or bridge domain left in VPP keeps the
  * bridge domain ID out of use, as VPP would refuse the BVI of every later
  * decap that took the ID. VPP here refuses to bring the BVI up and then to
- * delete it; carries out a BVI create whose reply is lost; and refuses to
- * delete the bridge domain of a decap whose VRF bind failed.
+ * delete it; carries out a BVI create whose reply is lost; refuses to
+ * delete the bridge domain of a decap whose VRF bind failed; and refuses
+ * to delete the bridge domain it created for a BVI join whose reply is lost.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, FailedDecapKeepsTheIdOfABviLeftInVpp)
 {
@@ -8914,7 +8915,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedDecapKeepsTheIdOfABviLeftInVpp)
 
     std::set<uint32_t> left;
 
-    for (int failure = 0; failure < 3; ++failure)
+    for (int failure = 0; failure < 4; ++failure)
     {
         ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
 
@@ -8936,8 +8937,12 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedDecapKeepsTheIdOfABviLeftInVpp)
             case 1:
                 vppMock().bviCreateReplyLost = true;
                 break;
-            default:
+            case 2:
                 vppMock().setVrfResult = -1;
+                vppMock().bdDelResult = -1;
+                break;
+            default:
+                vppMock().bridgeJoinRepliesLost.insert(bvi);
                 vppMock().bdDelResult = -1;
                 break;
         }
@@ -8955,6 +8960,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedDecapKeepsTheIdOfABviLeftInVpp)
         vppMock().adminUpFailures.clear();
         vppMock().deleteResult = 0;
         vppMock().bviCreateReplyLost = false;
+        vppMock().bridgeJoinRepliesLost.clear();
         vppMock().setVrfResult = 0;
         vppMock().bdDelResult = 0;
     }
@@ -9007,6 +9013,244 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RefusedDecapRemovalKeepsTheIdOutOfUse)
 }
 
 /*
+ * VPP creates the bridge domain when the BVI joins it, so a join whose
+ * reply is lost may leave one. The rollback deletes it, and the ID goes back
+ * once VPP confirmed that the BVI and the bridge domain are gone.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, LostBridgeJoinReplyStillDeletesTheBridgeDomain)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+    const uint32_t id = vppCallsTo("create_bvi_interface").back().id;
+    const std::string bvi = "bvi" + std::to_string(id);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    ASSERT_EQ(0u, vppMock().bdMembers.count(id));
+
+    vppMock().bridgeJoinRepliesLost.insert(bvi);
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(nullptr, vppEntry());
+    ASSERT_EQ(id, vppCallsTo("create_bvi_interface").back().id);
+    EXPECT_EQ(0u, vppMock().interfaces.count(bvi));
+    EXPECT_EQ(0u, vppMock().bdMembers.count(id));
+
+    vppMock().bridgeJoinRepliesLost.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(id, vppCallsTo("create_bvi_interface").back().id);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+}
+
+/*
+ * A decap whose tunnel may have joined the bridge domain, its reply lost,
+ * takes the tunnel out again before deleting the bridge domain, which VPP
+ * refuses while the tunnel is in it.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, LostTunnelJoinReplyTakesTheTunnelOutAgain)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+    const uint32_t id = vppCallsTo("create_bvi_interface").back().id;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+
+    vppMock().calls.clear();
+    vppMock().joinByIndexReplyLost = true;
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(nullptr, vppEntry());
+
+    vppMock().joinByIndexReplyLost = false;
+
+    const auto& calls = vppMock().calls;
+    auto joined = std::find_if(calls.begin(), calls.end(), [&](const VppCall& c) {
+        return c.api == "set_sw_interface_l2_bridge_shg_by_index" && c.flag && c.id == id;
+    });
+
+    ASSERT_NE(calls.end(), joined);
+
+    auto left = std::find_if(joined, calls.end(), [&](const VppCall& c) {
+        return c.api == "set_sw_interface_l2_bridge_shg_by_index" && !c.flag &&
+               c.name == joined->name && c.id == id;
+    });
+
+    EXPECT_NE(calls.end(), left);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(id, vppCallsTo("create_bvi_interface").back().id);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+}
+
+/*
+ * A decap that fails before its BVI joins the bridge domain has no bridge
+ * domain to delete, so its ID goes back once the BVI is gone, even with VPP
+ * refusing to delete bridge domains.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, DecapFailingBeforeTheBridgeJoinGivesTheIdBack)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+    const uint32_t id = vppCallsTo("create_bvi_interface").back().id;
+    const std::string bvi = "bvi" + std::to_string(id);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+
+    vppMock().adminUpFailures.insert(bvi);
+    vppMock().bdDelResult = -1;
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(nullptr, vppEntry());
+    ASSERT_EQ(id, vppCallsTo("create_bvi_interface").back().id);
+    EXPECT_EQ(0u, vppMock().interfaces.count(bvi));
+
+    vppMock().adminUpFailures.clear();
+    vppMock().bdDelResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(id, vppCallsTo("create_bvi_interface").back().id);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+}
+
+/*
+ * VPP refuses the BVI of a decap whose instance it has already, as one left
+ * by an earlier run. The decap deletes nothing of that BVI, keeps the ID out
+ * of use, and the next decap takes another.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, RefusedBviLeavesTheInstanceAlone)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+    const uint32_t id = vppCallsTo("create_bvi_interface").back().id;
+    const std::string bvi = "bvi" + std::to_string(id);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+
+    vppMock().interfaces.insert(bvi);
+
+    const auto attempts = vppMock().interfaceCreates;
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_EQ(attempts + 1, vppMock().interfaceCreates);
+    EXPECT_EQ(1u, vppMock().interfaces.count(bvi));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_NE(id, vppCallsTo("create_bvi_interface").back().id);
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+    EXPECT_EQ(1u, vppMock().interfaces.count(bvi));
+}
+
+/*
+ * A decap put back after a failed tunnel delete takes another ID than the
+ * one whose BVI VPP refused to delete, and leaves that BVI alone.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, RestoredDecapTakesAnotherIdThanABviLeftInVpp)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+    const uint32_t id = vppCallsTo("create_bvi_interface").back().id;
+    const std::string bvi = "bvi" + std::to_string(id);
+
+    vppMock().deleteResult = -1;
+    vppMock().vxlanTunnelDelResult = -EIO;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    ASSERT_EQ(1u, m_sw->m_bp_protection_unreleased.size());
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+
+    const uint32_t restored = vppCallsTo("create_bvi_interface").back().id;
+
+    EXPECT_NE(id, restored);
+    EXPECT_EQ(1u, vppMock().interfaces.count("bvi" + std::to_string(restored)));
+    EXPECT_EQ(1u, vppMock().interfaces.count(bvi));
+
+    vppMock().deleteResult = 0;
+    vppMock().vxlanTunnelDelResult = 0;
+}
+
+/*
+ * The decap terms of L3VNI map entries take their bridge domain IDs from the
+ * pool of the protection decaps, so a term that fails or goes with its BVI
+ * possibly left in VPP keeps the ID out of use too. VPP here creates the
+ * BVI of a term whose reply is lost; refuses to bind the VRF of a term and
+ * then to delete its BVI; and refuses to delete the BVI of a term that goes.
+ * Protection takes another ID each time, at its first attempt.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, FailedDecapTermKeepsTheIdOutOfProtection)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    std::set<uint32_t> left;
+
+    for (int failure = 0; failure < 3; ++failure)
+    {
+        sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+
+        if (failure == 0)
+        {
+            vppMock().bviCreateReplyLost = true;
+        }
+        else if (failure == 1)
+        {
+            vppMock().setVrfResult = -1;
+            vppMock().deleteResult = -1;
+        }
+
+        const size_t creates = vppCallsTo("create_bvi_interface").size();
+
+        ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000 + failure, &entry));
+        ASSERT_EQ(creates + 1, vppCallsTo("create_bvi_interface").size());
+
+        const uint32_t id = vppCallsTo("create_bvi_interface").back().id;
+
+        vppMock().bviCreateReplyLost = false;
+        vppMock().setVrfResult = 0;
+
+        if (failure == 2)
+        {
+            vppMock().deleteResult = -1;
+
+            ASSERT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sid(entry)));
+        }
+
+        vppMock().deleteResult = 0;
+
+        EXPECT_EQ(1u, vppMock().interfaces.count("bvi" + std::to_string(id)));
+
+        left.insert(id);
+
+        ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+        EXPECT_TRUE(tunnelUp("10.0.0.2"));
+        EXPECT_EQ(0u, left.count(vppCallsTo("create_bvi_interface").back().id));
+        ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    }
+}
+
+/*
  * A protection next hop has no VRF of its own, so a bridge port in another
  * VRF can bring the same one. It does not get the tunnel that decapsulates
  * into the first bridge port's VRF, and gets the tunnel once that one goes.
@@ -9036,8 +9280,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, SameNexthopInAnotherVrfDoesNotShareTheD
     addVlanMember(attr.value.oid, bp);
 
     auto group = createGroup();
+    auto shared = createProtectionNexthop("10.0.0.2");
 
-    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+    addGroupMember(group, shared);
 
     vppMock().calls.clear();
 
@@ -9051,6 +9296,25 @@ TEST_F(SwitchVppBridgePortProtectionVpp, SameNexthopInAnotherVrfDoesNotShareTheD
     EXPECT_NE(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), &attr));
     EXPECT_EQ(nullptr, vppEntry(8));
     expectDecapInto(m_vrA);
+
+    // a member taken before the refused one goes again
+    auto mixed = createGroup();
+
+    addGroupMember(mixed, createProtectionNexthop("10.0.0.3"));
+    addGroupMember(mixed, shared);
+
+    attr.value.oid = mixed;
+
+    const size_t adds = tunnelAdds();
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), &attr));
+    EXPECT_EQ(nullptr, vppEntry(8));
+    EXPECT_EQ(adds + 1, tunnelAdds());
+    EXPECT_FALSE(tunnelUp("10.0.0.3"));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->get(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), 1, &attr));
+    EXPECT_EQ(SAI_NULL_OBJECT_ID, attr.value.oid);
+
+    attr.value.oid = group;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
     EXPECT_FALSE(tunnelUp("10.0.0.2"));

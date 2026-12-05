@@ -154,6 +154,12 @@ struct VppMock
     int bdDelResult = 0;
     // VPP creates the BVI but create_bvi_interface() times out on the reply
     bool bviCreateReplyLost = false;
+    // VPP joins these interfaces to their bridge domain, creating it, but
+    // set_sw_interface_l2_bridge() times out on the reply
+    std::set<std::string> bridgeJoinRepliesLost;
+    // VPP joins an interface to its bridge domain, but
+    // set_sw_interface_l2_bridge_by_index() times out on the reply
+    bool joinByIndexReplyLost = false;
     // ip_vrf_del() result for the address family that fails, IPv4 or IPv6
     int vrfDelResult = 0;
     bool vrfDelFailsIpv6 = false;
