@@ -31,13 +31,29 @@ static int feature_reply_lost;
 
 /*
  * VXLAN tunnel requests put on the wire, whether the last was an add, its
- * tag, and whether its reply is lost or another request's ends its wait
+ * tag, and whether its reply is lost
  */
 static unsigned int vxlan_requests;
 static uint8_t vxlan_sent_is_add;
 static uint32_t vxlan_sent_context;
 static int vxlan_reply_lost;
-static int vxlan_foreign_reply;
+
+/*
+ * The late reply to an untagged request that timed out, read on the read
+ * before the one with the pending request's reply (FOREIGN_REPLY_BEFORE), or
+ * on the same read just after it (FOREIGN_REPLY_AFTER)
+ */
+enum { FOREIGN_REPLY_NONE, FOREIGN_REPLY_BEFORE, FOREIGN_REPLY_AFTER };
+static int foreign_reply;
+static int foreign_reply_read;
+
+static void read_foreign_reply(void)
+{
+    vl_api_ipip_add_tunnel_reply_t foreign = {0};
+    foreign.retval = htonl((uint32_t)VNET_API_ERROR_TUNNEL_EXIST);
+    foreign.sw_if_index = htonl(66);
+    vl_api_ipip_add_tunnel_reply_t_handler(&foreign);
+}
 
 void *__real__hash_set3(void *v, uword key, void *value, void *old_value);
 void *__real__hash_unset(void *v, uword key, void *old_value);
@@ -94,6 +110,7 @@ void *__wrap__hash_unset(void *v, uword key, void *old_value)
 void *__wrap_vl_socket_client_msg_alloc(int nbytes)
 {
     assert(request_message == NULL);
+    foreign_reply_read = 0;
     request_message = calloc(1, nbytes);
     assert(request_message != NULL);
     return request_message;
@@ -107,6 +124,11 @@ int __wrap_vl_socket_client_write(void)
 int __wrap_vl_socket_client_read(int wait)
 {
     vl_api_create_subif_t *request = request_message;
+    if (request != NULL && foreign_reply == FOREIGN_REPLY_BEFORE && !foreign_reply_read) {
+        foreign_reply_read = 1;
+        read_foreign_reply();
+        return 0;
+    }
     if (request == NULL) {
         /* WR() reads on for a reply that never comes */
         assert(classify_reply_lost || feature_reply_lost || vxlan_reply_lost);
@@ -179,13 +201,7 @@ int __wrap_vl_socket_client_read(int wait)
         ++vxlan_requests;
         vxlan_sent_is_add = tunnel->is_add;
         vxlan_sent_context = tunnel->context;
-        if (vxlan_foreign_reply) {
-            /* the late reply to an untagged request ends the wait */
-            vl_api_ipip_add_tunnel_reply_t foreign = {0};
-            foreign.retval = htonl((uint32_t)VNET_API_ERROR_TUNNEL_EXIST);
-            foreign.sw_if_index = htonl(66);
-            vl_api_ipip_add_tunnel_reply_t_handler(&foreign);
-        } else if (!vxlan_reply_lost) {
+        if (!vxlan_reply_lost) {
             /* the late reply to an add that timed out: VPP had the key */
             reply.context = late_context;
             reply.retval = htonl((uint32_t)VNET_API_ERROR_TUNNEL_EXIST);
@@ -208,6 +224,9 @@ int __wrap_vl_socket_client_read(int wait)
         vl_api_delete_subif_reply_t reply = {0};
         reply.retval = htonl((uint32_t)reply_status);
         vl_api_delete_subif_reply_t_handler(&reply);
+    }
+    if (foreign_reply == FOREIGN_REPLY_AFTER) {
+        read_foreign_reply();
     }
     free(request_message);
     request_message = NULL;
@@ -358,6 +377,14 @@ static int test_protection_requests(void)
         vpp_sonic_ext_l2_protection_del(16) != -ENOTSUP || protection_requests != 6)
         return 27;
     reply_status = 0;
+
+    /* the late reply to an untagged request, read first, doesn't end the wait:
+     * the set gets VPP's answer to it */
+    foreign_reply = FOREIGN_REPLY_BEFORE;
+    if (vpp_sonic_ext_l2_protection_set(16, true, src_mac, members, 2) != 0 ||
+        protection_requests != 7 || get_index_ptr(sent_context))
+        return 28;
+    foreign_reply = FOREIGN_REPLY_NONE;
 
     vec_free(socket.socket_tx_buffer);
     vat_main.socket_client_main = NULL;
@@ -545,19 +572,37 @@ static int test_vxlan_tunnel_requests(void)
         sw_if_index != 77)
         return 54;
 
-    /* the late reply to an untagged request ends an add's wait: the add
-     * fails, and does not take that request's TUNNEL_EXIST for its own */
-    vxlan_foreign_reply = 1;
+    /* the late reply to an untagged request, read first, doesn't end the
+     * add's wait: the add gets VPP's answer to it and its sw_if_index, not that
+     * request's TUNNEL_EXIST */
+    foreign_reply = FOREIGN_REPLY_BEFORE;
     sw_if_index = 5;
-    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != -EAGAIN || vxlan_requests != 6 ||
-        get_index_ptr(vxlan_sent_context) || sw_if_index != 5)
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != 0 || vxlan_requests != 6 ||
+        get_index_ptr(vxlan_sent_context) || sw_if_index != 77)
         return 55;
-    vxlan_foreign_reply = 0;
+
+    /* ... nor, should the add's own reply be lost, makes it anything but a
+     * timeout */
+    vxlan_reply_lost = 1;
+    sw_if_index = 5;
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != -99 || vxlan_requests != 7 ||
+        get_index_ptr(vxlan_sent_context) || sw_if_index != 5)
+        return 57;
+    vxlan_reply_lost = 0;
+
+    /* read on the same read just after the add's reply, it leaves the add
+     * VPP's answer */
+    foreign_reply = FOREIGN_REPLY_AFTER;
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != 0 || vxlan_requests != 8 ||
+        get_index_ptr(vxlan_sent_context) || sw_if_index != 77)
+        return 58;
+    foreign_reply = FOREIGN_REPLY_NONE;
 
     /* with no context slot free, nothing is sent */
+    sw_if_index = 5;
     uint32_t held = idx_map.index_map;
     idx_map.index_map = ~0u;
-    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != -ENOMEM || vxlan_requests != 6 ||
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != -ENOMEM || vxlan_requests != 8 ||
         sw_if_index != 5)
         return 56;
     idx_map.index_map = held;
