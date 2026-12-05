@@ -82,6 +82,23 @@ sai_object_id_t SwitchVpp::bridgePortProtectionVrf(
     sai_object_id_t vr = SAI_NULL_OBJECT_ID;
     several = false;
 
+    auto note = [&](sai_object_id_t vlanVr) {
+        SWSS_LOG_ENTER();
+
+        if (vr != SAI_NULL_OBJECT_ID && vr != vlanVr)
+        {
+            several = true;
+        }
+
+        // the lowest, so the choice doesn't depend on hash order
+        if (vr == SAI_NULL_OBJECT_ID || vlanVr < vr)
+        {
+            vr = vlanVr;
+        }
+    };
+
+    bool unrouted = false;
+
     for (const auto& member: m_objectHash.at(SAI_OBJECT_TYPE_VLAN_MEMBER))
     {
         auto bp = stored_attr(SAI_OBJECT_TYPE_VLAN_MEMBER, member.first, SAI_VLAN_MEMBER_ATTR_BRIDGE_PORT_ID);
@@ -91,6 +108,8 @@ sai_object_id_t SwitchVpp::bridgePortProtectionVrf(
         {
             continue;
         }
+
+        bool routed = false;
 
         for (const auto& rif: m_objectHash.at(SAI_OBJECT_TYPE_ROUTER_INTERFACE))
         {
@@ -105,33 +124,31 @@ sai_object_id_t SwitchVpp::bridgePortProtectionVrf(
                 continue;
             }
 
-            if (vr != SAI_NULL_OBJECT_ID && vr != rif_vr->value.oid)
-            {
-                several = true;
-            }
+            routed = true;
 
-            // the lowest, so the choice doesn't depend on hash order
-            if (vr == SAI_NULL_OBJECT_ID || rif_vr->value.oid < vr)
-            {
-                vr = rif_vr->value.oid;
-            }
+            note(rif_vr->value.oid);
         }
+
+        unrouted = unrouted || !routed;
     }
 
-    if (vr != SAI_NULL_OBJECT_ID)
+    if (vr != SAI_NULL_OBJECT_ID && !unrouted)
     {
         return vr;
     }
 
+    // a VLAN with no SVI counts as in the default VRF, as a port with none is
     sai_attribute_t attr;
     attr.id = SAI_SWITCH_ATTR_DEFAULT_VIRTUAL_ROUTER_ID;
 
     if (get(SAI_OBJECT_TYPE_SWITCH, m_switch_id, 1, &attr) != SAI_STATUS_SUCCESS)
     {
-        return SAI_NULL_OBJECT_ID;
+        return vr;
     }
 
-    return attr.value.oid;
+    note(attr.value.oid);
+
+    return vr;
 }
 
 sai_status_t SwitchVpp::syncBridgePortProtection(
@@ -190,6 +207,10 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
 
     auto cur = m_bp_protection.find(bridgePortId);
 
+    bool severalVrfs = false;
+
+    sai_object_id_t vr = bridgePortProtectionVrf(bridgePortId, severalVrfs);
+
     auto push = [&sid](const BridgePortProtection& entry) {
         SWSS_LOG_ENTER();
 
@@ -222,7 +243,9 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
     // the next sync pushes it even if unchanged. A caller that puts SAI back
     // syncs again to push what it put back. A forced sync is the one that
     // turns the node back on after a bridge domain change, so it pushes what
-    // VPP has again.
+    // VPP has again. With the port's VLANs in several VRFs, the members of
+    // the entry kept would carry the other VRFs' frames, so it goes without
+    // them, as the entry refused would have.
     auto fail = [&](sai_status_t status) {
         SWSS_LOG_ENTER();
 
@@ -230,7 +253,14 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
 
         if (cur != m_bp_protection.end())
         {
-            if (force)
+            bool strip = severalVrfs && !cur->second.members.empty();
+
+            if (strip)
+            {
+                cur->second.members.clear();
+            }
+
+            if (force || strip)
             {
                 cur->second.synced = push(cur->second) == 0;
             }
@@ -248,7 +278,7 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
                             sid.c_str(), next.sw_if_index, rc);
                 }
             }
-            else if (force && cur->second.synced)
+            else if ((force || strip) && cur->second.synced)
             {
                 // the push of the entry kept replaced it
                 vppMayHoldNext = false;
@@ -305,10 +335,6 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
         return fail(SAI_STATUS_FAILURE);
     }
 
-    bool severalVrfs = false;
-
-    sai_object_id_t vr = bridgePortProtectionVrf(bridgePortId, severalVrfs);
-
     sai_status_t status = m_tunnel_mgr.get_vxlan_inner_src_mac(vr, next.src_mac);
 
     if (status != SAI_STATUS_SUCCESS)
@@ -358,8 +384,9 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
     // The members carry one VRF's L3VNI, and the node redirects every VLAN of
     // the port: the peer would route the other VRFs' frames in that one. With
     // no member, an active entry drops them. Members come back when the
-    // port's VLANs are routed in one VRF, as a VLAN member or router
-    // interface change syncs again.
+    // port's VLANs are routed in one VRF, a VLAN with no SVI counting as in
+    // the default VRF, as a VLAN member or router interface change syncs
+    // again.
     if (severalVrfs)
     {
         SWSS_LOG_ERROR("bridge port %s is in VLANs routed in different VRFs; "
