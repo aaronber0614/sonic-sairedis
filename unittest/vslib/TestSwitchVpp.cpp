@@ -459,7 +459,7 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
     }
     if (mock.modelVxlanTunnelKeys)
     {
-        const std::string vppKey = VppMock::vxlanTunnelKey(src, dst, tunnel->vni);
+        const std::string vppKey = VppMock::vxlanTunnelKey(src, dst, tunnel->vni, tunnel->src_port);
 
         if (is_add)
         {
@@ -471,11 +471,11 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
             *sw_if_index = g_nextSwIfIndex++;
             g_vxlanTunnelDst[*sw_if_index] = dst;
             g_vxlanTunnelDecapAny[*sw_if_index] = tunnel->decap_any;
-            mock.vxlanTunnels[*sw_if_index] = {src, dst, tunnel->vni, tunnel->decap_any};
+            mock.vxlanTunnels[*sw_if_index] = {src, dst, tunnel->vni, tunnel->decap_any, tunnel->src_port};
             mock.vxlanTunnelKeys[vppKey] = *sw_if_index;
             if (tunnel->decap_any)
             {
-                mock.vxlanTunnelKeys[VppMock::vxlanWildcardKey(src, tunnel->vni)] = *sw_if_index;
+                mock.vxlanTunnelKeys[VppMock::vxlanWildcardKey(src, tunnel->vni, tunnel->src_port)] = *sw_if_index;
             }
             if (mock.vxlanTunnelAddReplyLostSrcs.erase(src))
             {
@@ -504,11 +504,12 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
                 mock.vxlanTunnels.erase(t_it);
                 if (t.decapAny)
                 {
-                    const std::string wildcard = VppMock::vxlanWildcardKey(t.src, t.vni);
+                    const std::string wildcard = VppMock::vxlanWildcardKey(t.src, t.vni, t.port);
                     mock.vxlanTunnelKeys.erase(wildcard);
                     for (const auto& kv : mock.vxlanTunnels)
                     {
-                        if (kv.second.decapAny && kv.second.src == t.src && kv.second.vni == t.vni)
+                        if (kv.second.decapAny && kv.second.src == t.src && kv.second.vni == t.vni &&
+                            kv.second.port == t.port)
                         {
                             mock.vxlanTunnelKeys[wildcard] = kv.first;
                             break;
@@ -4540,12 +4541,13 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
         }
 
         // VNI 0 creates a next hop without SAI_NEXT_HOP_ATTR_TUNNEL_VNI; the
-        // tunnel is m_tunnel unless given
+        // tunnel is m_tunnel and the peer 10.0.0.2 unless given
         sai_status_t createNexthop(
                 uint32_t vni,
                 sai_object_id_t& nh,
                 const uint8_t *remoteRouterMac = nullptr,
-                sai_object_id_t tunnel = SAI_NULL_OBJECT_ID)
+                sai_object_id_t tunnel = SAI_NULL_OBJECT_ID,
+                const char *peer = "10.0.0.2")
         {
             SWSS_LOG_ENTER();
 
@@ -4557,7 +4559,7 @@ class SwitchVppTunnelNexthop : public SwitchVppVrf
             attrs[0].id = SAI_NEXT_HOP_ATTR_TYPE;
             attrs[0].value.s32 = SAI_NEXT_HOP_TYPE_TUNNEL_ENCAP;
             attrs[1].id = SAI_NEXT_HOP_ATTR_IP;
-            attrs[1].value.ipaddr = ipv4("10.0.0.2");
+            attrs[1].value.ipaddr = ipv4(peer);
             attrs[2].id = SAI_NEXT_HOP_ATTR_TUNNEL_ID;
             attrs[2].value.oid = tunnel != SAI_NULL_OBJECT_ID ? tunnel : m_tunnel;
 
@@ -5517,15 +5519,24 @@ TEST_F(SwitchVppTunnelNexthop, LostIpv6TermTunnelAddReplyDeletesTheTunnel)
 
 /*
  * VPP creates an IPv4 decap term's tunnel but its reply is lost. The term
- * fails and deletes the tunnel, so VPP takes the VTEP's next term for the VNI.
- * With the delete refused as well, the tunnel stays, and its placeholder
- * remote, named by the term's ID, keeps no later term out.
+ * fails and deletes the tunnel, so VPP takes the VTEP's next term for the VNI,
+ * which uses the ID again. With the delete refused as well, the tunnel stays,
+ * and its placeholder remote, named by the term's ID, keeps no later term out.
  */
 TEST_F(SwitchVppTunnelNexthop, LostIpv4TermTunnelAddReplyDeletesTheTunnel)
 {
     vppMock().modelVxlanTunnelKeys = true;
 
     sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+
+    // the placeholder of the ID the failed term gets
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+    ASSERT_EQ(1u, vppMock().vxlanTunnels.size());
+
+    const std::string placeholder = vppMock().vxlanTunnels.begin()->second.dst;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    ASSERT_TRUE(vppMock().vxlanTunnels.empty());
 
     vppMock().vxlanTunnelAddReplyLostSrcs.insert("10.0.0.1");
     ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
@@ -5540,6 +5551,7 @@ TEST_F(SwitchVppTunnelNexthop, LostIpv4TermTunnelAddReplyDeletesTheTunnel)
 
     const uint32_t retried = vppMock().vxlanTunnels.begin()->first;
 
+    EXPECT_EQ(placeholder, vppMock().vxlanTunnels.at(retried).dst);
     EXPECT_EQ(retried, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
 
     // a peer's tunnel for the VNI comes and goes; any other peer's packets
@@ -5627,6 +5639,177 @@ TEST_F(SwitchVppTunnelNexthop, FailedIpv4TermLeavesTheTunnelOfAnotherForTheVni)
 
     EXPECT_EQ(1u, vppMock().vxlanTunnels.count(term));
     EXPECT_EQ(term, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
+
+    // the failed term's ID, next to the first term's, is free again
+    in_addr addr;
+    char next[INET_ADDRSTRLEN];
+
+    ASSERT_EQ(1, inet_pton(AF_INET, vppMock().vxlanTunnels.at(term).dst.c_str(), &addr));
+    addr.s_addr = htonl(ntohl(addr.s_addr) + 1);
+    ASSERT_NE(nullptr, inet_ntop(AF_INET, &addr, next, sizeof(next)));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(second)));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 2000, &second));
+    ASSERT_EQ(2u, vppMock().vxlanTunnels.size());
+
+    for (const auto& tunnel: vppMock().vxlanTunnels)
+    {
+        if (tunnel.first != term)
+        {
+            EXPECT_EQ(next, tunnel.second.dst);
+        }
+    }
+}
+
+/*
+ * A next hop to a class E peer has the VXLAN key of the placeholder remote the
+ * VTEP's next IPv4 term for its VNI gets, so VPP refuses the term's tunnel as
+ * a duplicate. The term leaves the next hop's tunnel and its route alone,
+ * keeps that ID out of use, and takes the next one.
+ */
+TEST_F(SwitchVppTunnelNexthop, Ipv4DecapTermLeavesATunnelWithTheKeyOfItsPlaceholder)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+
+    // the first ID's placeholder; the term's removal frees the ID
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+    ASSERT_EQ(1u, vppMock().vxlanTunnels.size());
+
+    const std::string first = vppMock().vxlanTunnels.begin()->second.dst;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    ASSERT_TRUE(vppMock().vxlanTunnels.empty());
+
+    // the next hop's decapsulation takes the first ID, so the term would get
+    // the second, whose placeholder is the peer
+    in_addr addr;
+    char peer[INET_ADDRSTRLEN];
+
+    ASSERT_EQ(1, inet_pton(AF_INET, first.c_str(), &addr));
+    addr.s_addr = htonl(ntohl(addr.s_addr) + 1);
+    ASSERT_NE(nullptr, inet_ntop(AF_INET, &addr, peer, sizeof(peer)));
+
+    sai_object_id_t nh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC, SAI_NULL_OBJECT_ID, peer));
+
+    const uint32_t nhTunnel = vxlanTunnelTo(peer);
+
+    ASSERT_NE(~0u, nhTunnel);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(nhTunnel).decapAny);
+
+    const std::string route = createIpv4Route(m_vrA, "192.0.2.0", "255.255.255.0", nh);
+    const auto routeKey = std::make_pair(tableOf(m_vrA), std::string("192.0.2.0/24"));
+
+    ASSERT_EQ((std::vector<uint32_t>{nhTunnel}), vppMock().fibRoutePaths.at(routeKey));
+
+    vppMock().deletedVxlanTunnels.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+
+    EXPECT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
+    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+    EXPECT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", peer, 2000));
+    EXPECT_EQ((std::vector<uint32_t>{nhTunnel}), vppMock().fibRoutePaths.at(routeKey));
+
+    const uint32_t term = vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000);
+
+    ASSERT_NE(nhTunnel, term);
+    ASSERT_EQ(1u, vppMock().vxlanTunnels.count(term));
+    EXPECT_NE(peer, vppMock().vxlanTunnels.at(term).dst);
+    EXPECT_NE(first, vppMock().vxlanTunnels.at(term).dst);
+
+    // the term outlives the next hop, and goes with its map entry
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTE_ENTRY, route));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
+    EXPECT_EQ(std::vector<uint32_t>{nhTunnel}, vppMock().deletedVxlanTunnels);
+    EXPECT_EQ(term, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    EXPECT_EQ((std::vector<uint32_t>{nhTunnel, term}), vppMock().deletedVxlanTunnels);
+    EXPECT_TRUE(vppMock().vxlanTunnels.empty());
+}
+
+/*
+ * VPP keys a VXLAN tunnel on its UDP port too. An IPv4 decap term made before
+ * SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT changes is deleted with the port it was
+ * made with, so the tunnel goes and its ID is used again; the next term has
+ * the new port.
+ */
+TEST_F(SwitchVppTunnelNexthop, Ipv4DecapTermGoesAfterTheVxlanPortChanges)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+    ASSERT_EQ(1u, vppMock().vxlanTunnels.size());
+
+    const uint32_t term = vppMock().vxlanTunnels.begin()->first;
+    const std::string placeholder = vppMock().vxlanTunnels.at(term).dst;
+
+    EXPECT_EQ(4789, vppMock().vxlanTunnels.at(term).port);
+
+    sai_attribute_t port;
+
+    port.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT;
+    port.value.u16 = 4790;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &port));
+
+    vppMock().deletedVxlanTunnels.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    EXPECT_EQ(std::vector<uint32_t>{term}, vppMock().deletedVxlanTunnels);
+    EXPECT_TRUE(vppMock().vxlanTunnels.empty());
+    EXPECT_EQ(~0u, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+    ASSERT_EQ(1u, vppMock().vxlanTunnels.size());
+
+    const uint32_t again = vppMock().vxlanTunnels.begin()->first;
+
+    EXPECT_EQ(placeholder, vppMock().vxlanTunnels.at(again).dst);
+    EXPECT_EQ(4790, vppMock().vxlanTunnels.at(again).port);
+    EXPECT_EQ(again, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000, 4790));
+    EXPECT_EQ(~0u, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    EXPECT_TRUE(vppMock().vxlanTunnels.empty());
+}
+
+/*
+ * A decap_any next-hop tunnel of the VNI holds the source-independent entry
+ * when VPP creates an IPv4 term's tunnel and loses the reply. The term deletes
+ * its tunnel by key, and the entry goes back to the next hop's tunnel.
+ */
+TEST_F(SwitchVppTunnelNexthop, LostIpv4TermTunnelAddReplyGivesTheWildcardBack)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t nh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+
+    const uint32_t nhTunnel = vxlanTunnelTo("10.0.0.2");
+
+    ASSERT_NE(~0u, nhTunnel);
+    ASSERT_TRUE(vppMock().vxlanTunnels.at(nhTunnel).decapAny);
+    ASSERT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
+
+    sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+
+    vppMock().deletedVxlanTunnels.clear();
+    vppMock().vxlanTunnelAddReplyLostSrcs.insert("10.0.0.1");
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+    ASSERT_TRUE(vppMock().vxlanTunnelAddReplyLostSrcs.empty());
+
+    ASSERT_EQ(1u, vppMock().deletedVxlanTunnels.size());
+    EXPECT_NE(nhTunnel, vppMock().deletedVxlanTunnels[0]);
+    EXPECT_EQ(1u, vppMock().vxlanTunnels.size());
+    EXPECT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.2", 2000));
+    EXPECT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
 }
 
 /*
@@ -9301,8 +9484,31 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedFeatureQueryIsRetried)
         addGroupMember(group, createProtectionNexthop("10.0.0.2"));
         vppMock().featureResult = -99;
 
+        // what swss asks
+        auto query = [&]()
+        {
+            list.count = 2;
+            return m_sw->queryAttrEnumValuesCapability(m_switchId, SAI_OBJECT_TYPE_NEXT_HOP_GROUP,
+                                                       SAI_NEXT_HOP_GROUP_ATTR_TYPE, &list);
+        };
+
         bool ok = setGroup(group) == SAI_STATUS_FAILURE && vppMock().l2ProtSetCalls == 0 &&
-            m_sw->queryNextHopGroupTypeCapability(&list) == SAI_STATUS_FAILURE;
+            m_sw->queryNextHopGroupTypeCapability(&list) == SAI_STATUS_FAILURE &&
+            query() == SAI_STATUS_FAILURE;
+
+        // a bridge port created with the group is not created either
+        auto port = registerPort("bobm2", "Ethernet8", 8);
+        auto bp = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+        auto battrs = bridgePortAttrs(port);
+
+        battrs.emplace_back();
+        battrs.back().id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+        battrs.back().value.oid = group;
+
+        ok = ok && m_sw->create(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), m_switchId,
+                static_cast<uint32_t>(battrs.size()), battrs.data()) == SAI_STATUS_FAILURE &&
+            m_sw->m_objectHash.at(SAI_OBJECT_TYPE_BRIDGE_PORT).count(sid(bp)) == 0 &&
+            vppMock().l2ProtSetCalls == 0;
 
         vppMock().featureResult = 0;
         list.count = 2;
@@ -9310,6 +9516,44 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedFeatureQueryIsRetried)
         ok = ok && setGroup(group) == SAI_STATUS_SUCCESS && vppMock().l2ProtSetCalls == 1 &&
             m_sw->queryNextHopGroupTypeCapability(&list) == SAI_STATUS_SUCCESS && list.count == 2 &&
             types[1] == SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT;
+
+        types[1] = 0;
+        ok = ok && query() == SAI_STATUS_SUCCESS && list.count == 2 &&
+            types[1] == SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT;
+
+        _exit(ok ? 0 : 1);
+    };
+
+    ASSERT_EXIT(check(), ::testing::ExitedWithCode(0), "");
+}
+
+/*
+ * A failed query for the l2-protection feature leaves no answer behind, so a
+ * later query that finds the feature off makes the platform unable to protect.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, FailedFeatureQueryThenFeatureOff)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+
+    auto check = [this]()
+    {
+        int32_t types[2];
+        sai_s32_list_t list = { 2, types };
+        auto group = createGroup();
+
+        addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+        vppMock().featureResult = -99;
+
+        bool ok = setGroup(group) == SAI_STATUS_FAILURE &&
+            m_sw->queryNextHopGroupTypeCapability(&list) == SAI_STATUS_FAILURE;
+
+        vppMock().featureResult = 0;
+        vppMock().enabledFeatures.erase("l2-protection");
+        list.count = 2;
+
+        ok = ok && setGroup(group) == SAI_STATUS_NOT_SUPPORTED && vppMock().l2ProtSetCalls == 0 &&
+            m_sw->queryNextHopGroupTypeCapability(&list) == SAI_STATUS_SUCCESS && list.count == 1 &&
+            types[0] == SAI_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP;
 
         _exit(ok ? 0 : 1);
     };

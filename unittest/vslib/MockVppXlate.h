@@ -302,7 +302,7 @@ struct VppMock
      * vxlanWildcardKey(). An add whose key is there fails; a delete removes
      * the tunnel its key leads to, which need not be the one asked for, and
      * re-points the source-independent entry at another decap_any tunnel
-     * from the same local address and VNI.
+     * from the same local address, VNI and UDP port.
      */
     bool modelVxlanTunnelKeys = false;
     struct VxlanTunnel
@@ -311,6 +311,7 @@ struct VppMock
         std::string dst;
         uint32_t vni = 0;
         bool decapAny = false;
+        uint16_t port = 4789;
     };
     std::map<uint32_t, VxlanTunnel> vxlanTunnels;
     std::map<std::string, uint32_t> vxlanTunnelKeys;
@@ -355,20 +356,23 @@ struct VppMock
      * the tunnel to remote is another local VTEP's (IPv6 keys have no local
      * address, and VPP then drops the packet).
      */
-    uint32_t vxlanDecapLookup(const std::string& local, const std::string& remote, uint32_t vni) const;
+    uint32_t vxlanDecapLookup(const std::string& local, const std::string& remote, uint32_t vni,
+                              uint16_t port = 4789) const;
 
     /**
      * @brief VPP's key of a VXLAN tunnel: "local|remote|VNI" for IPv4, and
-     * "*|remote|VNI" for IPv6, whose key has no local address.
+     * "*|remote|VNI" for IPv6, whose key has no local address. VPP keys the
+     * local UDP port too: "|port" follows unless it is 4789.
      */
-    static std::string vxlanTunnelKey(const std::string& local, const std::string& remote, uint32_t vni);
+    static std::string vxlanTunnelKey(const std::string& local, const std::string& remote, uint32_t vni,
+                                      uint16_t port = 4789);
 
     /**
      * @brief Patch 0017's key of the source-independent entry of a decap_any
      * tunnel: the key of a tunnel to 0.0.0.0 for IPv4, and of a tunnel to
      * the local address for IPv6.
      */
-    static std::string vxlanWildcardKey(const std::string& local, uint32_t vni);
+    static std::string vxlanWildcardKey(const std::string& local, uint32_t vni, uint16_t port = 4789);
 
     /**
      * @brief Rule set of the last vpp_pbh_table_add_replace() call, which is

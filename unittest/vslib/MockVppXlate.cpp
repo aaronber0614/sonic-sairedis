@@ -164,10 +164,11 @@ std::vector<VppCall> VppMock::callsTo(const std::string& api, const std::string&
     return matching;
 }
 
-uint32_t VppMock::vxlanDecapLookup(const std::string& local, const std::string& remote, uint32_t vni) const
+uint32_t VppMock::vxlanDecapLookup(const std::string& local, const std::string& remote, uint32_t vni,
+                                   uint16_t port) const
 {
     SWSS_LOG_ENTER();
-    auto it = vxlanTunnelKeys.find(vxlanTunnelKey(local, remote, vni));
+    auto it = vxlanTunnelKeys.find(vxlanTunnelKey(local, remote, vni, port));
     if (it != vxlanTunnelKeys.end())
     {
         // an IPv6 key has no local address: VPP drops the packet if the
@@ -175,22 +176,24 @@ uint32_t VppMock::vxlanDecapLookup(const std::string& local, const std::string& 
         auto t = vxlanTunnels.find(it->second);
         return t == vxlanTunnels.end() || t->second.src == local ? it->second : ~0u;
     }
-    it = vxlanTunnelKeys.find(vxlanWildcardKey(local, vni));
+    it = vxlanTunnelKeys.find(vxlanWildcardKey(local, vni, port));
     return it != vxlanTunnelKeys.end() ? it->second : ~0u;
 }
 
-std::string VppMock::vxlanTunnelKey(const std::string& local, const std::string& remote, uint32_t vni)
+std::string VppMock::vxlanTunnelKey(const std::string& local, const std::string& remote, uint32_t vni,
+                                    uint16_t port)
 {
     SWSS_LOG_ENTER();
     const bool ip6 = local.find(':') != std::string::npos;
-    return (ip6 ? std::string("*") : local) + "|" + remote + "|" + std::to_string(vni);
+    return (ip6 ? std::string("*") : local) + "|" + remote + "|" + std::to_string(vni) +
+        (port == 4789 ? std::string() : "|" + std::to_string(port));
 }
 
-std::string VppMock::vxlanWildcardKey(const std::string& local, uint32_t vni)
+std::string VppMock::vxlanWildcardKey(const std::string& local, uint32_t vni, uint16_t port)
 {
     SWSS_LOG_ENTER();
     const bool ip6 = local.find(':') != std::string::npos;
-    return vxlanTunnelKey(local, ip6 ? local : "0.0.0.0", vni);
+    return vxlanTunnelKey(local, ip6 ? local : "0.0.0.0", vni, port);
 }
 
 const std::vector<vpp_pbh_rule_t>& VppMock::lastPbhRules() const
