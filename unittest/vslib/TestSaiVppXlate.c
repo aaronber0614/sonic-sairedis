@@ -283,6 +283,45 @@ int main(void)
         return 13;
 
     /*
+     * l2-protection SET and DEL are tagged the same way: replies to a request
+     * that timed out complete nothing, and each request's own reply completes
+     * it with VPP's result.
+     */
+    int protection_request = 0;
+    vl_api_sonic_ext_l2_protection_set_reply_t prot_set = {0};
+    vl_api_sonic_ext_l2_protection_del_reply_t prot_del = {0};
+
+    old_context = store_ptr(&protection_request);
+    if (finish_tagged_request(old_context, -99) != -99 || get_index_ptr(old_context))
+        return 16;
+
+    current_context = store_ptr(&protection_request);
+    prot_set.context = prot_del.context = old_context;
+    vat_main.retval = 123;
+    vat_main.result_ready = 0;
+    vl_api_sonic_ext_l2_protection_set_reply_t_handler(&prot_set);
+    vl_api_sonic_ext_l2_protection_del_reply_t_handler(&prot_del);
+    if (vat_main.result_ready || vat_main.retval != 123 ||
+        get_index_ptr(current_context) != (uintptr_t)&protection_request)
+        return 17;
+
+    prot_set.context = current_context;
+    prot_set.retval = htonl((uint32_t)-7);
+    vl_api_sonic_ext_l2_protection_set_reply_t_handler(&prot_set);
+    if (!vat_main.result_ready || vat_main.retval != -7 || get_index_ptr(current_context) ||
+        finish_tagged_request(current_context, vat_main.retval) != -7)
+        return 18;
+
+    vat_main.result_ready = 0;
+    current_context = store_ptr(&protection_request);
+    prot_del.context = current_context;
+    prot_del.retval = htonl((uint32_t)-6);
+    vl_api_sonic_ext_l2_protection_del_reply_t_handler(&prot_del);
+    if (!vat_main.result_ready || vat_main.retval != -6 || get_index_ptr(current_context) ||
+        finish_tagged_request(current_context, vat_main.retval) != -6)
+        return 19;
+
+    /*
      * sflow drop monitoring: the reply carries only a status, which must reach
      * the waiting caller byte-swapped and sign-extended so that
      * SwitchVpp::sflowDropMonitoringSet() can tell success from failure.

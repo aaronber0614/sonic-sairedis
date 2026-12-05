@@ -6230,6 +6230,64 @@ TEST_F(SwitchVppDecapHostPath, LateTunnelMapEntryGivesDecapBviAHostPath)
     EXPECT_LT(unpair, del);
 }
 
+/*
+ * A late router interface gives a shared decap its host path; removing the
+ * VNI's map entry tears it down, and a new map entry gets a host path of its
+ * own.
+ */
+TEST_F(SwitchVppDecapHostPath, MapEntryRemovalTearsDownTheLateHostPathOfASharedDecap)
+{
+    sai_object_id_t nh1;
+    sai_object_id_t nh2;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(4000, nh1, REMOTE_ROUTER_MAC));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(4000, nh2, REMOTE_ROUTER_MAC));
+
+    vppMock().calls.clear();
+
+    sai_object_id_t mapEntry = createEncapMapEntry(m_vrB, 4000);
+
+    auto bvi = decapBvi();
+
+    EXPECT_TRUE(vppCallsTo("configure_lcp_interface").empty());
+
+    m_kernelMasters["Vlan3000"] = "Vrft";
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 3000));
+
+    int pair = vppCallIndex("configure_lcp_interface", bvi + " tap_" + bvi);
+
+    ASSERT_NE(-1, pair);
+    EXPECT_TRUE(vppMock().calls[pair].flag);
+
+    vppMock().calls.clear();
+    m_deletedRedirects.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(mapEntry)));
+
+    int unpair = vppCallIndex("configure_lcp_interface", bvi + " tap_" + bvi);
+    int del = vppCallIndex("delete_bvi_interface", bvi);
+
+    ASSERT_NE(-1, unpair);
+    ASSERT_NE(-1, del);
+    EXPECT_FALSE(vppMock().calls[unpair].flag);
+    EXPECT_LT(unpair, del);
+    EXPECT_EQ((std::vector<std::string>{"tap_" + bvi}), m_deletedRedirects);
+
+    vppMock().calls.clear();
+    m_redirects.clear();
+
+    createEncapMapEntry(m_vrB, 4000);
+
+    auto newBvi = decapBvi();
+    int newPair = vppCallIndex("configure_lcp_interface", newBvi + " tap_" + newBvi);
+
+    ASSERT_NE(-1, newPair);
+    EXPECT_TRUE(vppMock().calls[newPair].flag);
+    EXPECT_EQ((std::vector<std::string>{"tap_" + newBvi + " Vrft"}), m_redirects);
+}
+
 TEST_F(SwitchVppDecapHostPath, NoKernelVrfMeansNoHostPath)
 {
     // the VR has a VLAN router interface, but its SVI is in no kernel VRF
@@ -7486,7 +7544,50 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionGivesASendOnlyTunnelDecapAny)
 
         ASSERT_NE(~0u, tunnel);
         EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+
+        ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(sendNh, m_vrB, sw_if_index));
+        EXPECT_EQ(tunnel, sw_if_index);
     }
+}
+
+/*
+ * A protection path that upgraded a send-only tunnel but cannot add its
+ * decap takes decap_any away again.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, FailedProtectionDecapTakesDecapAnyBack)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t sendNh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, sendNh, REMOTE_ROUTER_MAC, createUnmappedTunnel()));
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2", createPeerTunnel("10.0.0.2")));
+
+    vppMock().deletedVxlanTunnels.clear();
+    vppMock().setVrfResult = -1;
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
+
+    vppMock().setVrfResult = 0;
+
+    // recreated with decap_any, then without it
+    EXPECT_EQ(2u, vppMock().deletedVxlanTunnels.size());
+
+    uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
+
+    ASSERT_NE(~0u, tunnel);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+
+    uint32_t sw_if_index = ~0u;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(sendNh, m_vrB, sw_if_index));
+    EXPECT_EQ(tunnel, sw_if_index);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo("10.0.0.2")).decapAny);
 }
 
 /*
