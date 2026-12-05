@@ -456,6 +456,7 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
         {
             if (mock.vxlanTunnelKeys.count(key))
             {
+                mock.refusedVxlanTunnelAdds++;
                 return -75; // VNET_API_ERROR_TUNNEL_EXIST
             }
             *sw_if_index = g_nextSwIfIndex++;
@@ -7298,6 +7299,40 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionCannotTakeATunnelSharedWithAn
                 createProtectionNexthop("10.0.0.2"), vr, out));
     EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
     EXPECT_TRUE(bridgingOf(tunnel).empty());
+    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+}
+
+/*
+ * Nor can it take a tunnel an L2VNI holds alone, and it does not ask VPP for
+ * a second tunnel with the same key.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionCannotTakeATunnelAnL2VniHoldsAlone)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t l2Entry;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, mapL2Vni("10.0.0.2", 4000, 300, l2Entry));
+
+    uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
+
+    ASSERT_NE(~0u, tunnel);
+
+    auto vr = createVr();
+
+    createEncapMapEntry(vr, 4000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(vr, 4000));
+
+    vppMock().calls.clear();
+    vppMock().deletedVxlanTunnels.clear();
+
+    TunnelManager::ProtectionTunnel out;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->m_tunnel_mgr.acquire_protection_vxlan_tunnel(
+                createProtectionNexthop("10.0.0.2"), vr, out));
+    EXPECT_EQ(0u, tunnelAdds());
+    EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
     EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
 }
 

@@ -1465,6 +1465,15 @@ TunnelManager::acquire_protection_vxlan_tunnel(
     auto shared_it = m_shared_encap_tunnels.find(key);
 
     if (shared_it == m_shared_encap_tunnels.end()) {
+        // VPP would refuse a second tunnel for the key of an L2VNI's own
+        auto l2_it = m_l2_tunnel_map.find(key);
+        if (l2_it != m_l2_tunnel_map.end()) {
+            SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is an L2 tunnel; "
+                           "it cannot be a protection path into a VRF",
+                           l2_it->second.data.sw_if_index, vni);
+            return SAI_STATUS_FAILURE;
+        }
+
         vpp_vxlan_tunnel_t req{};
         req.dst_port = m_vxlan_port;
         req.src_port = m_vxlan_port;

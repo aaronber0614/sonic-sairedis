@@ -292,6 +292,8 @@ struct VppMock
     std::map<std::string, uint32_t> vxlanTunnelKeys;
     // the sw_if_index of each tunnel a delete removed, in order
     std::vector<uint32_t> deletedVxlanTunnels;
+    // adds refused because a tunnel with the key exists
+    unsigned int refusedVxlanTunnelAdds = 0;
     // L2 output classify tables (IPv4, IPv6, other) bound to each sw_if_index
     std::map<uint32_t, std::array<uint32_t, 3>> l2OutputTables;
 
