@@ -318,19 +318,18 @@ sai_status_t SwitchVpp::removeNexthop(
             sai_object_id_t nh_oid = SAI_NULL_OBJECT_ID;
             sai_deserialize_object_id(serializedObjectId, nh_oid);
             had_decap = m_tunnel_mgr.nexthop_has_vxlan_decap(nh_oid);
-            CHECK_STATUS(m_tunnel_mgr.remove_tunnel_encap_nexthop(serializedObjectId));
+            status = m_tunnel_mgr.remove_tunnel_encap_nexthop(serializedObjectId);
+            if (had_decap) {
+                // A protection path kept out of the tunnel's decap into
+                // another VRF can have it now, even if a later entry of the
+                // next hop failed to go. No group member uses the next hop.
+                resyncBridgePortProtections();
+            }
+            CHECK_STATUS(status);
         }
     }
 
-    status = remove_internal(SAI_OBJECT_TYPE_NEXT_HOP, serializedObjectId);
-
-    if (status == SAI_STATUS_SUCCESS && had_decap) {
-        // a protection path kept out of the tunnel's decap into another VRF
-        // can have it now
-        resyncBridgePortProtections();
-    }
-
-    return status;
+    return remove_internal(SAI_OBJECT_TYPE_NEXT_HOP, serializedObjectId);
 }
 
 sai_status_t

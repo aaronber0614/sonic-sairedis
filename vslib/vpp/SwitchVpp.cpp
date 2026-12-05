@@ -2622,12 +2622,14 @@ sai_status_t SwitchVpp::remove_dispatch(
             return status;
         }
 
+        bool is_vxlan = false;
         auto term_obj = get_sai_object(object_type, serializedObjectId);
         if (term_obj) {
             sai_attribute_t attr;
             attr.id = SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_TUNNEL_TYPE;
             if (term_obj->get_attr(attr) == SAI_STATUS_SUCCESS &&
                 attr.value.s32 == SAI_TUNNEL_TYPE_VXLAN) {
+                is_vxlan = true;
                 status = m_tunnel_mgr.remove_l2_vxlan_tunnel_term(serializedObjectId);
                 if (status != SAI_STATUS_SUCCESS) {
                     SWSS_LOG_ERROR("Failed to remove L2 VXLAN decap term %s",
@@ -2636,7 +2638,13 @@ sai_status_t SwitchVpp::remove_dispatch(
                 }
             }
         }
-        return remove_internal(object_type, serializedObjectId);
+        CHECK_STATUS(remove_internal(object_type, serializedObjectId));
+        if (is_vxlan) {
+            // as for the tunnel: a protection next hop the L2 tunnel blocked
+            // may take its key now
+            resyncBridgePortProtections();
+        }
+        return SAI_STATUS_SUCCESS;
     }
 
     if(object_type == SAI_OBJECT_TYPE_MIRROR_SESSION) {
