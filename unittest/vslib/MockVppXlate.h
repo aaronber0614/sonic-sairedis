@@ -148,6 +148,8 @@ struct VppMock
     int mplsResult = 0;
     int adminResult = 0;
     int deleteResult = 0;
+    // create_bvi_interface() result while nonzero
+    int bviCreateResult = 0;
     // ip_vrf_del() result for the address family that fails, IPv4 or IPv6
     int vrfDelResult = 0;
     bool vrfDelFailsIpv6 = false;
@@ -269,6 +271,9 @@ struct VppMock
     bool rejectDuplicateVxlanTunnels = false;
     std::set<std::string> activeVxlanTunnels;
     int vxlanTunnelDelResult = 0;
+    // "local|remote|VNI" keys whose vpp_vxlan_tunnel_add_del deletes fail,
+    // keeping the tunnel
+    std::set<std::string> vxlanTunnelDelFailKeys;
     // the next vpp_vxlan_tunnel_add_del adds that fail, changing nothing
     unsigned int vxlanTunnelAddFailures = 0;
     int nbrAddDelResult = 0;

@@ -613,6 +613,10 @@ extern "C" int __wrap_create_bvi_interface(uint8_t *mac_address, uint32_t instan
 {
     SWSS_LOG_ENTER();
     ++vppMock().interfaceCreates;
+    if (vppMock().bviCreateResult != 0)
+    {
+        return vppMock().bviCreateResult;
+    }
     if (!vppMock().interfaces.insert("bvi" + std::to_string(instance)).second)
     {
         return -1;
