@@ -6716,9 +6716,41 @@ class SwitchVppBridgePortProtectionVpp : public SwitchVppTunnelNexthop
             return vlan;
         }
 
+        // the P2P tunnel orchagent creates to a remote VTEP for its protection next hop
+        sai_object_id_t createPeerTunnel(
+                const char *peer)
+        {
+            SWSS_LOG_ENTER();
+
+            auto tunnel = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL, m_switchId);
+
+            sai_attribute_t tattrs[6];
+
+            tattrs[0].id = SAI_TUNNEL_ATTR_TYPE;
+            tattrs[0].value.s32 = SAI_TUNNEL_TYPE_VXLAN;
+            tattrs[1].id = SAI_TUNNEL_ATTR_ENCAP_SRC_IP;
+            tattrs[1].value.ipaddr = ipv4("10.0.0.1");
+            tattrs[2].id = SAI_TUNNEL_ATTR_ENCAP_MAPPERS;
+            tattrs[2].value.objlist.count = 1;
+            tattrs[2].value.objlist.list = &m_encapMap;
+            tattrs[3].id = SAI_TUNNEL_ATTR_DECAP_MAPPERS;
+            tattrs[3].value.objlist.count = 1;
+            tattrs[3].value.objlist.list = &m_decapMap;
+            tattrs[4].id = SAI_TUNNEL_ATTR_PEER_MODE;
+            tattrs[4].value.s32 = SAI_TUNNEL_PEER_MODE_P2P;
+            tattrs[5].id = SAI_TUNNEL_ATTR_ENCAP_DST_IP;
+            tattrs[5].value.ipaddr = ipv4(peer);
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->create_internal(SAI_OBJECT_TYPE_TUNNEL, sid(tunnel), m_switchId, 6, tattrs));
+
+            return tunnel;
+        }
+
         // what orchagent creates for a remote VTEP sharing the protected ES
         sai_object_id_t createProtectionNexthop(
-                const char *peer)
+                const char *peer,
+                sai_object_id_t tunnel = SAI_NULL_OBJECT_ID)
         {
             SWSS_LOG_ENTER();
 
@@ -6731,7 +6763,7 @@ class SwitchVppBridgePortProtectionVpp : public SwitchVppTunnelNexthop
             attrs[1].id = SAI_NEXT_HOP_ATTR_IP;
             attrs[1].value.ipaddr = ipv4(peer);
             attrs[2].id = SAI_NEXT_HOP_ATTR_TUNNEL_ID;
-            attrs[2].value.oid = m_tunnel;
+            attrs[2].value.oid = tunnel != SAI_NULL_OBJECT_ID ? tunnel : m_tunnel;
 
             EXPECT_EQ(SAI_STATUS_SUCCESS,
                     m_sw->create(SAI_OBJECT_TYPE_NEXT_HOP, sid(nh), m_switchId, 3, attrs));
@@ -7270,6 +7302,119 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ReleasedProtectionLeavesTheTunnelToAnL2
     ASSERT_EQ(1u, bridging.size());
     EXPECT_EQ(300u, bridging[0].id);
     EXPECT_TRUE(bridging[0].flag);
+}
+
+/*
+ * A protection path through orchagent's P2P tunnel to the peer creates the
+ * VPP tunnel with decap_any, so a route next hop through the P2MP VTEP that
+ * decapsulates can share it.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, PeerTunnelIsSharedWithRouteNexthops)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2", createPeerTunnel("10.0.0.2")));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(1u, tunnelAdds());
+
+    uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
+
+    ASSERT_NE(~0u, tunnel);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+
+    sai_object_id_t routeNh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, routeNh));
+    EXPECT_EQ(1u, tunnelAdds());
+
+    uint32_t sw_if_index = ~0u;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(routeNh, m_vrA, sw_if_index));
+    EXPECT_EQ(tunnel, sw_if_index);
+}
+
+/*
+ * A protection path gives decap_any to a tunnel it shares with a next hop
+ * that only sends, as a tunnel it created would have, so a route next hop
+ * that decapsulates can share the tunnel too; again after its release took
+ * decap_any away.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionGivesASendOnlyTunnelDecapAny)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t sendNh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, sendNh, REMOTE_ROUTER_MAC, createUnmappedTunnel()));
+
+    uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
+
+    ASSERT_NE(~0u, tunnel);
+    ASSERT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2", createPeerTunnel("10.0.0.2")));
+
+    for (bool again : {false, true})
+    {
+        SCOPED_TRACE(again ? "attached again" : "attached");
+
+        vppMock().deletedVxlanTunnels.clear();
+
+        ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+        EXPECT_EQ(std::vector<uint32_t>{tunnel}, vppMock().deletedVxlanTunnels);
+
+        tunnel = vxlanTunnelTo("10.0.0.2");
+
+        ASSERT_NE(~0u, tunnel);
+        EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+        ASSERT_NE(nullptr, vppEntry());
+        ASSERT_EQ(1u, vppEntry()->members.size());
+        EXPECT_EQ(memberTo("10.0.0.2"), vppEntry()->members[0]);
+
+        uint32_t sw_if_index = ~0u;
+
+        ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(sendNh, m_vrB, sw_if_index));
+        EXPECT_EQ(tunnel, sw_if_index);
+
+        vppMock().calls.clear();
+
+        sai_object_id_t routeNh;
+
+        ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, routeNh));
+        EXPECT_EQ(0u, tunnelAdds());
+        ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(routeNh)));
+
+        vppMock().deletedVxlanTunnels.clear();
+
+        ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+        EXPECT_EQ(std::vector<uint32_t>{tunnel}, vppMock().deletedVxlanTunnels);
+
+        tunnel = vxlanTunnelTo("10.0.0.2");
+
+        ASSERT_NE(~0u, tunnel);
+        EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+    }
+}
+
+/*
+ * A tunnel's owners are keyed by next hop, so a route next hop cannot also
+ * be a protection path.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, ProtectionTakesOnlyABridgePortNexthop)
+{
+    sai_object_id_t routeNh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, routeNh));
+
+    TunnelManager::ProtectionTunnel out;
+
+    EXPECT_EQ(SAI_STATUS_NOT_SUPPORTED,
+            m_sw->m_tunnel_mgr.acquire_protection_vxlan_tunnel(routeNh, m_vrA, out));
 }
 
 /*

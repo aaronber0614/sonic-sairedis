@@ -1340,13 +1340,23 @@ TunnelManager::acquire_protection_vxlan_tunnel(
         SWSS_LOG_ERROR("Protection next hop %s not found", nh_id.c_str());
         return SAI_STATUS_FAILURE;
     }
+    sai_attribute_t attr;
+
+    // The tunnel's owners are keyed by next hop: a route next hop must not
+    // also own it as a protection path
+    attr.id = SAI_NEXT_HOP_ATTR_TYPE;
+    if (nh_obj->get_attr(attr) != SAI_STATUS_SUCCESS ||
+        attr.value.s32 != SAI_NEXT_HOP_TYPE_BRIDGE_PORT) {
+        SWSS_LOG_ERROR("Protection next hop %s is not of type BRIDGE_PORT", nh_id.c_str());
+        return SAI_STATUS_NOT_SUPPORTED;
+    }
+
     auto tunnel_obj = nh_obj->get_linked_object(SAI_OBJECT_TYPE_TUNNEL, SAI_NEXT_HOP_ATTR_TUNNEL_ID);
     if (!tunnel_obj) {
         SWSS_LOG_ERROR("Protection next hop %s has no tunnel", nh_id.c_str());
         return SAI_STATUS_FAILURE;
     }
 
-    sai_attribute_t attr;
     attr.id = SAI_TUNNEL_ATTR_TYPE;
     if (tunnel_obj->get_attr(attr) != SAI_STATUS_SUCCESS ||
         attr.value.s32 != SAI_TUNNEL_TYPE_VXLAN) {
@@ -1449,7 +1459,9 @@ TunnelManager::acquire_protection_vxlan_tunnel(
         req.vni = vni;
         // Create the tunnel the way an EVPN route next hop to this peer and
         // L3VNI through the P2MP VTEP does, so that next hop can share it:
-        // VPP reads decap_any only when it creates a tunnel.
+        // VPP reads decap_any only when it creates a tunnel. The protection
+        // next hop's own tunnel is orchagent's P2P tunnel to the peer, so its
+        // peer mode does not decide.
         req.decap_any = true;
         sai_ip_address_t src_addr = src_ip;
         sai_ip_address_t dst_addr = dst_ip;
@@ -1494,9 +1506,37 @@ TunnelManager::acquire_protection_vxlan_tunnel(
                                    shared.tunnel_data.sw_if_index, vni);
                     return SAI_STATUS_FAILURE;
                 }
+                // Next hops that only send created the tunnel without
+                // decap_any. Recreate it with decap_any as a new tunnel would
+                // have, or a route next hop that decapsulates could not share
+                // it while this decap is there.
+                bool enabled_decap_any = false;
+                if (!shared.req.decap_any) {
+                    VxlanEncapEntry* active = nullptr;
+                    auto nh_it = shared.encap_owners.empty()
+                        ? m_tunnel_encap_nexthop_map.end()
+                        : m_tunnel_encap_nexthop_map.find(shared.encap_owners.back().first);
+                    if (nh_it != m_tunnel_encap_nexthop_map.end()) {
+                        for (auto& entry : nh_it->second) {
+                            if (entry.key == key) {
+                                active = &entry;
+                                break;
+                            }
+                        }
+                    }
+                    if (!active || recreate_vpp_vxlan_encap_with_decap_any(*active, true) != SAI_STATUS_SUCCESS) {
+                        SWSS_LOG_ERROR("Failed to enable decap_any on VXLAN tunnel VNI %u for "
+                                       "protection next hop %s", vni, nh_id.c_str());
+                        return SAI_STATUS_FAILURE;
+                    }
+                    enabled_decap_any = true;
+                }
                 TunnelVPPData decap_data = shared.tunnel_data;
                 decap_data.ip_vrf = vrf;
                 if (create_vpp_vxlan_decap(decap_data) != SAI_STATUS_SUCCESS) {
+                    if (enabled_decap_any) {
+                        clear_shared_vxlan_decap_any(key);
+                    }
                     return SAI_STATUS_FAILURE;
                 }
                 shared.tunnel_data = decap_data;
