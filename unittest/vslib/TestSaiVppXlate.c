@@ -38,6 +38,10 @@ static uint8_t vxlan_sent_is_add;
 static uint32_t vxlan_sent_context;
 static int vxlan_reply_lost;
 
+/* the last MAC age or trim setting request put on the wire, and its tag */
+static unsigned int setting_requests;
+static uint32_t setting_sent_context;
+
 /*
  * The late reply to an untagged request that timed out, read on the read
  * before the one with the pending request's reply (FOREIGN_REPLY_BEFORE), or
@@ -213,6 +217,38 @@ int __wrap_vl_socket_client_read(int wait)
             reply.sw_if_index = htonl(tunnel->is_add && reply_status == 0 ? 77 : ~0u);
             vl_api_vxlan_add_del_tunnel_v3_reply_t_handler(&reply);
         }
+    } else if (msg_id == (u16)(VL_API_BRIDGE_DOMAIN_SET_MAC_AGE + l2_msg_id_base)) {
+        vl_api_bridge_domain_set_mac_age_t *age = request_message;
+        vl_api_bridge_domain_set_mac_age_reply_t reply = {0};
+        ++setting_requests;
+        setting_sent_context = age->context;
+        reply.context = age->context;
+        reply.retval = htonl((uint32_t)reply_status);
+        vl_api_bridge_domain_set_mac_age_reply_t_handler(&reply);
+    } else if (msg_id == (u16)(VL_API_SONIC_EXT_TRIM_GLOBAL_SET + sonic_ext_trim_msg_id_base)) {
+        vl_api_sonic_ext_trim_global_set_t *set = request_message;
+        vl_api_sonic_ext_trim_global_set_reply_t reply = {0};
+        ++setting_requests;
+        setting_sent_context = set->context;
+        reply.context = set->context;
+        reply.retval = htonl((uint32_t)reply_status);
+        vl_api_sonic_ext_trim_global_set_reply_t_handler(&reply);
+    } else if (msg_id == (u16)(VL_API_SONIC_EXT_TRIM_DSCP_MAP_SET + sonic_ext_trim_msg_id_base)) {
+        vl_api_sonic_ext_trim_dscp_map_set_t *set = request_message;
+        vl_api_sonic_ext_trim_dscp_map_set_reply_t reply = {0};
+        ++setting_requests;
+        setting_sent_context = set->context;
+        reply.context = set->context;
+        reply.retval = htonl((uint32_t)reply_status);
+        vl_api_sonic_ext_trim_dscp_map_set_reply_t_handler(&reply);
+    } else if (msg_id == (u16)(VL_API_SONIC_EXT_TRIM_QUEUE_SET + sonic_ext_trim_msg_id_base)) {
+        vl_api_sonic_ext_trim_queue_set_t *set = request_message;
+        vl_api_sonic_ext_trim_queue_set_reply_t reply = {0};
+        ++setting_requests;
+        setting_sent_context = set->context;
+        reply.context = set->context;
+        reply.retval = htonl((uint32_t)reply_status);
+        vl_api_sonic_ext_trim_queue_set_reply_t_handler(&reply);
     } else if (msg_id == VL_API_CREATE_SUBIF) {
         vl_api_create_subif_reply_t reply = {0};
         reply.context = request->context;
@@ -613,6 +649,83 @@ static int test_vxlan_tunnel_requests(void)
     return 0;
 }
 
+/*
+ * Every request whose reply handler completes it through
+ * complete_tagged_reply() waits for its own reply: the late reply to an
+ * untagged request that timed out, read first, ends none of their waits, and
+ * each gets VPP's answer to it, not that request's TUNNEL_EXIST.
+ */
+static int test_foreign_replies(void)
+{
+    socket_client_main_t socket = {0};
+    socket.socket_enable = 1;
+    vat_main.socket_client_main = &socket;
+    vpp_client_init = 1;
+    sonic_ext_l2_prot_msg_id_base = 2000;
+    classify_msg_id_base = 3000;
+    sonic_ext_msg_id_base = 4000;
+    l2_msg_id_base = 6000;
+    sonic_ext_trim_msg_id_base = 7000;
+
+    vat_main.sw_if_index_by_interface_name = hash_create_string(0, sizeof(uword));
+    u8 *port = format(0, "bobm16%c", 0);
+    hash_set_mem(vat_main.sw_if_index_by_interface_name, port, 16);
+
+    foreign_reply = FOREIGN_REPLY_BEFORE;
+
+    reply_status = 0;
+    unsigned int sent = protection_requests;
+    if (vpp_sonic_ext_l2_protection_del(16) != 0 || protection_requests != sent + 1 ||
+        get_index_ptr(sent_context))
+        return 60;
+
+    bool enabled = false;
+    sent = feature_requests;
+    if (vpp_sonic_ext_feature_get("pbh", &enabled) != 0 || !enabled ||
+        feature_requests != sent + 1 || get_index_ptr(feature_sent_context))
+        return 61;
+
+    const uint8_t mask[16] = { 0xff };
+    uint32_t table_index = ~0u;
+    sent = classify_requests;
+    if (vpp_classify_table_create(8, 4096, 0, 1, ~0u, 0, mask, sizeof(mask), &table_index) != 0 ||
+        table_index != 42 || classify_requests != sent + 1 || get_index_ptr(classify_sent_context))
+        return 62;
+    if (vpp_classify_table_delete(42) != 0 || classify_requests != sent + 2 ||
+        get_index_ptr(classify_sent_context))
+        return 63;
+
+    reply_status = -3;
+    if (vpp_bridge_domain_set_mac_age(10, 3) != -3 || setting_requests != 1 ||
+        setting_sent_context == VPP_INVALID_CTX_INDEX || get_index_ptr(setting_sent_context))
+        return 64;
+
+    if (vpp_sonic_ext_trim_global_set(true, 256, 0, 0, 0, 7) != -3 || setting_requests != 2 ||
+        get_index_ptr(setting_sent_context))
+        return 65;
+
+    const uint8_t dscp_to_queue[64] = { 0 };
+    if (vpp_sonic_ext_trim_dscp_map_set(dscp_to_queue) != -3 || setting_requests != 3 ||
+        get_index_ptr(setting_sent_context))
+        return 66;
+
+    if (vpp_sonic_ext_trim_queue_set("bobm16", 7, true, 1000, 2000) != -3 ||
+        setting_requests != 4 || get_index_ptr(setting_sent_context))
+        return 67;
+
+    reply_status = 0;
+    if (vpp_sonic_ext_trim_global_set(false, 256, 0, 0, 0, 7) != 0 || setting_requests != 5 ||
+        get_index_ptr(setting_sent_context))
+        return 68;
+    foreign_reply = FOREIGN_REPLY_NONE;
+
+    hash_free(vat_main.sw_if_index_by_interface_name);
+    vec_free(port);
+    vec_free(socket.socket_tx_buffer);
+    vat_main.socket_client_main = NULL;
+    return 0;
+}
+
 int main(void)
 {
     vpp_sonic_ext_trim_counters_t expired = {0};
@@ -808,5 +921,8 @@ int main(void)
     rc = test_vxlan_tunnel_requests();
     if (rc)
         return rc;
-    return test_feature_queries();
+    rc = test_feature_queries();
+    if (rc)
+        return rc;
+    return test_foreign_replies();
 }
