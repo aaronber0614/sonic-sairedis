@@ -8,6 +8,17 @@ static int check_cache_locks;
 static unsigned int cache_updates;
 static unsigned int unlocked_cache_updates;
 
+/* the last l2-protection request put on the wire */
+static unsigned int protection_requests;
+static uint32_t sent_context;
+static uint32_t sent_sw_if_index;
+static uint8_t sent_active;
+static uint8_t sent_src_mac[6];
+static uint8_t sent_n_members;
+static vpp_l2_protection_member_t sent_members[2];
+/* the context of an earlier request, whose late reply comes first */
+static uint32_t late_context = VPP_INVALID_CTX_INDEX;
+
 void *__real__hash_set3(void *v, uword key, void *value, void *old_value);
 void *__real__hash_unset(void *v, uword key, void *old_value);
 
@@ -77,14 +88,46 @@ int __wrap_vl_socket_client_read(int wait)
 {
     vl_api_create_subif_t *request = request_message;
     assert(request != NULL);
-    if (ntohs(request->_vl_msg_id) == VL_API_CREATE_SUBIF) {
+    u16 msg_id = ntohs(request->_vl_msg_id);
+    if (msg_id == (u16)(VL_API_SONIC_EXT_L2_PROTECTION_SET + sonic_ext_l2_prot_msg_id_base)) {
+        vl_api_sonic_ext_l2_protection_set_t *set = request_message;
+        vl_api_sonic_ext_l2_protection_set_reply_t reply = {0};
+        ++protection_requests;
+        sent_context = set->context;
+        sent_sw_if_index = ntohl(set->sw_if_index);
+        sent_active = set->active;
+        memcpy(sent_src_mac, set->src_mac, sizeof(sent_src_mac));
+        sent_n_members = set->n_members;
+        for (u8 i = 0; i < set->n_members && i < 2; i++) {
+            sent_members[i].tunnel_sw_if_index = ntohl(set->members[i].tunnel_sw_if_index);
+            memcpy(sent_members[i].dst_mac, set->members[i].dst_mac, sizeof(sent_members[i].dst_mac));
+        }
+        reply.context = late_context;
+        vl_api_sonic_ext_l2_protection_set_reply_t_handler(&reply);
+        assert(!vat_main.result_ready);
+        reply.context = set->context;
+        reply.retval = htonl((uint32_t)reply_status);
+        vl_api_sonic_ext_l2_protection_set_reply_t_handler(&reply);
+    } else if (msg_id == (u16)(VL_API_SONIC_EXT_L2_PROTECTION_DEL + sonic_ext_l2_prot_msg_id_base)) {
+        vl_api_sonic_ext_l2_protection_del_t *del = request_message;
+        vl_api_sonic_ext_l2_protection_del_reply_t reply = {0};
+        ++protection_requests;
+        sent_context = del->context;
+        sent_sw_if_index = ntohl(del->sw_if_index);
+        reply.context = late_context;
+        vl_api_sonic_ext_l2_protection_del_reply_t_handler(&reply);
+        assert(!vat_main.result_ready);
+        reply.context = del->context;
+        reply.retval = htonl((uint32_t)reply_status);
+        vl_api_sonic_ext_l2_protection_del_reply_t_handler(&reply);
+    } else if (msg_id == VL_API_CREATE_SUBIF) {
         vl_api_create_subif_reply_t reply = {0};
         reply.context = request->context;
         reply.retval = htonl((uint32_t)reply_status);
         reply.sw_if_index = htonl(139);
         vl_api_create_subif_reply_t_handler(&reply);
     } else {
-        assert(ntohs(request->_vl_msg_id) == VL_API_DELETE_SUBIF);
+        assert(msg_id == VL_API_DELETE_SUBIF);
         vl_api_delete_subif_reply_t reply = {0};
         reply.retval = htonl((uint32_t)reply_status);
         vl_api_delete_subif_reply_t_handler(&reply);
@@ -94,7 +137,15 @@ int __wrap_vl_socket_client_read(int wait)
     return 0;
 }
 
+void saivpp_log_debug(const char *func, const char *fmt, ...)
+{
+}
+
 void saivpp_log_info(const char *func, const char *fmt, ...)
+{
+}
+
+void saivpp_log_warn(const char *func, const char *fmt, ...)
 {
 }
 
@@ -159,6 +210,66 @@ static int test_subinterface_cache(void)
                 unlocked_cache_updates, cache_updates);
         return 10;
     }
+    return 0;
+}
+
+/*
+ * l2-protection SET and DEL put their tag on the wire: VPP's reply to each
+ * completes it with VPP's result, and the late reply to an earlier request
+ * that timed out, which comes first, completes nothing.
+ */
+static int test_protection_requests(void)
+{
+    socket_client_main_t socket = {0};
+    socket.socket_enable = 1;
+    vat_main.socket_client_main = &socket;
+    vpp_client_init = 1;
+    sonic_ext_l2_prot_msg_id_base = 2000;
+
+    int earlier = 0;
+    late_context = store_ptr(&earlier);
+    if (finish_tagged_request(late_context, -99) != -99 || get_index_ptr(late_context))
+        return 20;
+
+    const uint8_t src_mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    const vpp_l2_protection_member_t members[2] = {
+        { 7, { 0x02, 0x00, 0x00, 0x00, 0x00, 0x07 } },
+        { 9, { 0x02, 0x00, 0x00, 0x00, 0x00, 0x09 } },
+    };
+
+    reply_status = 0;
+    if (vpp_sonic_ext_l2_protection_set(16, true, src_mac, members, 2) != 0 ||
+        protection_requests != 1)
+        return 21;
+    if (sent_context == VPP_INVALID_CTX_INDEX || sent_context == late_context ||
+        get_index_ptr(sent_context) || sent_sw_if_index != 16 || !sent_active ||
+        memcmp(sent_src_mac, src_mac, sizeof(src_mac)) || sent_n_members != 2 ||
+        sent_members[0].tunnel_sw_if_index != 7 ||
+        memcmp(sent_members[0].dst_mac, members[0].dst_mac, sizeof(members[0].dst_mac)) ||
+        sent_members[1].tunnel_sw_if_index != 9 ||
+        memcmp(sent_members[1].dst_mac, members[1].dst_mac, sizeof(members[1].dst_mac)))
+        return 22;
+
+    reply_status = -7;
+    if (vpp_sonic_ext_l2_protection_set(16, false, src_mac, NULL, 0) != -7 ||
+        protection_requests != 2 || sent_context == VPP_INVALID_CTX_INDEX ||
+        get_index_ptr(sent_context) || sent_active || sent_n_members)
+        return 23;
+
+    reply_status = VPP_L2_PROTECTION_NO_SUCH_ENTRY;
+    if (vpp_sonic_ext_l2_protection_del(16) != VPP_L2_PROTECTION_NO_SUCH_ENTRY ||
+        protection_requests != 3 || sent_context == VPP_INVALID_CTX_INDEX ||
+        sent_context == late_context || get_index_ptr(sent_context) || sent_sw_if_index != 16)
+        return 24;
+
+    reply_status = 0;
+    if (vpp_sonic_ext_l2_protection_del(17) != 0 || protection_requests != 4 ||
+        get_index_ptr(sent_context) || sent_sw_if_index != 17)
+        return 25;
+
+    vec_free(socket.socket_tx_buffer);
+    vat_main.socket_client_main = NULL;
+    late_context = VPP_INVALID_CTX_INDEX;
     return 0;
 }
 
@@ -340,5 +451,8 @@ int main(void)
     if (!vat_main.result_ready || vat_main.retval)
         return 15;
 
-    return test_subinterface_cache();
+    int rc = test_subinterface_cache();
+    if (rc)
+        return rc;
+    return test_protection_requests();
 }

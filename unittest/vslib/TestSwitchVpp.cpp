@@ -7562,6 +7562,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedProtectionDecapTakesDecapAnyBack)
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, sendNh, REMOTE_ROUTER_MAC, createUnmappedTunnel()));
 
+    std::string route = createIpv4Route(m_vrB, "192.0.2.0", "255.255.255.0", sendNh);
+    const auto routeKey = std::make_pair(tableOf(m_vrB), std::string("192.0.2.0/24"));
+
     auto group = createGroup();
 
     addGroupMember(group, createProtectionNexthop("10.0.0.2", createPeerTunnel("10.0.0.2")));
@@ -7585,9 +7588,15 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedProtectionDecapTakesDecapAnyBack)
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(sendNh, m_vrB, sw_if_index));
     EXPECT_EQ(tunnel, sw_if_index);
+    // the route follows each recreation
+    EXPECT_EQ((std::vector<uint32_t>{tunnel}), vppMock().fibRoutePaths.at(routeKey));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
     EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo("10.0.0.2")).decapAny);
+    EXPECT_EQ((std::vector<uint32_t>{vxlanTunnelTo("10.0.0.2")}), vppMock().fibRoutePaths.at(routeKey));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTE_ENTRY, route));
 }
 
 /*
@@ -7635,6 +7644,56 @@ TEST_F(SwitchVppBridgePortProtectionVpp, HeldBackDecapIsAddedWhenTheProtectionPa
     ASSERT_EQ(1u, tunMacs.size());
     EXPECT_EQ(tunnel, tunMacs[0].id);
     EXPECT_EQ("22:fd:e1:99:49:9e", tunMacs[0].name);
+}
+
+/*
+ * If VPP refuses the held-back decap when the protection path goes, the
+ * protection path still goes, the tunnel only sends, and the VRF's mapping
+ * coming back gives the next hop its decap.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, RefusedHeldBackDecapLeavesTheTunnelSendOnly)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    auto otherMap = createMap(SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI);
+
+    sai_object_id_t routeNh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, routeNh, REMOTE_ROUTER_MAC, createTunnelWithEncapMap(otherMap)));
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2", createPeerTunnel("10.0.0.2")));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+    auto mapEntry = createEncapMapEntry(m_vrB, 1000, otherMap);
+
+    vppMock().setVrfResult = -1;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+
+    vppMock().setVrfResult = 0;
+
+    EXPECT_EQ(nullptr, vppEntry());
+
+    uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
+
+    ASSERT_NE(~0u, tunnel);
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+
+    uint32_t sw_if_index = ~0u;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(routeNh, m_vrB, sw_if_index));
+    EXPECT_EQ(tunnel, sw_if_index);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sid(mapEntry)));
+
+    vppMock().calls.clear();
+
+    createEncapMapEntry(m_vrB, 1000, otherMap);
+    expectDecapInto(m_vrB);
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo("10.0.0.2")).decapAny);
 }
 
 /*
