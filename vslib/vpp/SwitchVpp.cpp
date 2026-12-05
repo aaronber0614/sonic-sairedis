@@ -2583,12 +2583,16 @@ sai_status_t SwitchVpp::remove_dispatch(
         // before the SAI object and its DECAP_MAPPERS links are torn down, in case
         // the TUNNEL is deleted while its TUNNEL_MAP_ENTRYs are still present.
         m_tunnel_mgr.handle_l3_vxlan_tunnel_removal(object_id);
-        CHECK_STATUS(m_tunnel_mgr.handle_l2_vxlan_tunnel_removal(object_id));
-        CHECK_STATUS(remove_internal(object_type, serializedObjectId));
+        sai_status_t status = m_tunnel_mgr.handle_l2_vxlan_tunnel_removal(object_id);
+        if (status == SAI_STATUS_SUCCESS)
+        {
+            status = remove_internal(object_type, serializedObjectId);
+        }
         // as for a VNI_TO_VLAN map entry: an L3 next hop's tunnel it bridged
-        // may decapsulate into a VRF now
+        // may decapsulate into a VRF now. A teardown that failed part way
+        // may still have freed some of the tunnel's L2 keys.
         resyncBridgePortProtections();
-        return SAI_STATUS_SUCCESS;
+        return status;
     }
 
     if (object_type == SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY)
@@ -2602,16 +2606,21 @@ sai_status_t SwitchVpp::remove_dispatch(
             (map_type != nullptr &&
              (map_type->value.s32 == SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID ||
               map_type->value.s32 == SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI));
-        CHECK_STATUS(m_tunnel_mgr.handle_l2_vxlan_tunnel_map_entry_removal(
-            serializedObjectId));
-        CHECK_STATUS(remove_internal(object_type, serializedObjectId));
-        if (is_l2_vni_to_vlan) {
-            m_tunnel_mgr.refresh_l3_vni_router_mac(SAI_NULL_OBJECT_ID);
+        sai_status_t status = m_tunnel_mgr.handle_l2_vxlan_tunnel_map_entry_removal(
+            serializedObjectId);
+        if (status == SAI_STATUS_SUCCESS)
+        {
+            status = remove_internal(object_type, serializedObjectId);
+            if (status == SAI_STATUS_SUCCESS && is_l2_vni_to_vlan) {
+                m_tunnel_mgr.refresh_l3_vni_router_mac(SAI_NULL_OBJECT_ID);
+            }
         }
+        // also after a teardown that failed part way, which may still have
+        // freed some L2 keys or moved a next hop's decap
         if (is_l2_vni_to_vlan || is_l3_vni) {
             resyncBridgePortProtections();
         }
-        return SAI_STATUS_SUCCESS;
+        return status;
     }
 
     if (object_type == SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY)
@@ -2634,17 +2643,20 @@ sai_status_t SwitchVpp::remove_dispatch(
                 if (status != SAI_STATUS_SUCCESS) {
                     SWSS_LOG_ERROR("Failed to remove L2 VXLAN decap term %s",
                                    serializedObjectId.c_str());
-                    return status;
                 }
             }
         }
-        CHECK_STATUS(remove_internal(object_type, serializedObjectId));
+        if (status == SAI_STATUS_SUCCESS)
+        {
+            status = remove_internal(object_type, serializedObjectId);
+        }
         if (is_vxlan) {
             // as for the tunnel: a protection next hop the L2 tunnel blocked
-            // may take its key now
+            // may take its key now, even if a later L2 tunnel of the term
+            // failed to go
             resyncBridgePortProtections();
         }
-        return SAI_STATUS_SUCCESS;
+        return status;
     }
 
     if(object_type == SAI_OBJECT_TYPE_MIRROR_SESSION) {
