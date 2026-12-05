@@ -609,6 +609,16 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
     const uint32_t old_sw_if_index = entry.tunnel_data.sw_if_index;
     const bool old_decap_any = entry.req.decap_any;
 
+    // The tunnel's neighbor carries the inner destination MAC of its owner
+    // that came last, which need not be the caller's
+    std::array<uint8_t, 6> dst_mac = entry.dst_mac;
+    {
+        auto it = m_shared_encap_tunnels.find(entry.key);
+        if (it != m_shared_encap_tunnels.end() && !it->second.encap_owners.empty()) {
+            dst_mac = it->second.encap_owners.back().second;
+        }
+    }
+
     std::vector<sai_object_id_t> affected_nhs;
     std::vector<VxlanEncapEntry*> shared_entries;
     for (auto& nh_pair : m_tunnel_encap_nexthop_map) {
@@ -628,7 +638,7 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
     m_switch_db->detachRoutesForNexthops(affected_nhs, detached_routes);
 
     if (remove_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
-                               entry.dst_mac.data()) != SAI_STATUS_SUCCESS) {
+                               dst_mac.data()) != SAI_STATUS_SUCCESS) {
         SWSS_LOG_ERROR("Failed to remove VXLAN tunnel sw_if %u for VNI %u before recreate",
                        old_sw_if_index, entry.req.vni);
         m_switch_db->reattachRoutesForNexthops(detached_routes);
@@ -638,12 +648,12 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
     auto shared_it = m_shared_encap_tunnels.find(entry.key);
     entry.req.decap_any = decap_any;
     if (create_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
-                               entry.dst_mac.data()) != SAI_STATUS_SUCCESS) {
+                               dst_mac.data()) != SAI_STATUS_SUCCESS) {
         SWSS_LOG_ERROR("Failed to recreate VXLAN tunnel for VNI %u with decap_any=%d",
                        entry.req.vni, decap_any);
         entry.req.decap_any = old_decap_any;
         if (create_vpp_vxlan_encap(entry.req, entry.tunnel_data, false,
-                                   entry.dst_mac.data()) == SAI_STATUS_SUCCESS) {
+                                   dst_mac.data()) == SAI_STATUS_SUCCESS) {
             for (auto* shared : shared_entries) {
                 shared->req.decap_any = old_decap_any;
                 shared->tunnel_data.sw_if_index = entry.tunnel_data.sw_if_index;
@@ -752,6 +762,12 @@ TunnelManager::attach_nexthop_vxlan_decap(
     auto shared_it = m_shared_encap_tunnels.find(entry.key);
     if (shared_it != m_shared_encap_tunnels.end() &&
         !shared_it->second.decap_owners.empty()) {
+        const auto& shared_vrf = shared_it->second.tunnel_data.ip_vrf;
+        if (shared_vrf && shared_vrf->m_obj_id != ip_vrf->m_obj_id) {
+            SWSS_LOG_ERROR("VXLAN tunnel VNI %u already decapsulates into another VRF; "
+                           "not adding decap for next hop %s", vni, nh_id.c_str());
+            return;
+        }
         entry.tunnel_data = shared_it->second.tunnel_data;
         entry.has_decap = true;
         shared_it->second.decap_owners.insert(nexthop_oid);
@@ -943,7 +959,10 @@ TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
                 shared_it != m_shared_encap_tunnels.end() &&
                 !shared_it->second.decap_owners.empty();
             if (!shared_still_has_decap) {
-                remove_vpp_vxlan_decap(entry.tunnel_data);
+                // the shared entry's decap is the one the owners' entries copy
+                remove_vpp_vxlan_decap(shared_it != m_shared_encap_tunnels.end()
+                                           ? shared_it->second.tunnel_data
+                                           : entry.tunnel_data);
                 if (shared_it != m_shared_encap_tunnels.end()) {
                     shared_it->second.tunnel_data.bd_id = 0;
                     shared_it->second.tunnel_data.ip_vrf.reset();
@@ -953,6 +972,7 @@ TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
             entry.has_decap = false;
             entry.tunnel_data.ip_vrf.reset();
             entry.tunnel_data.bd_id = 0;
+            entry.tunnel_data.decap_host_if.clear();
 
             if (entry.req.decap_any && !shared_still_has_decap) {
                 if (recreate_vpp_vxlan_encap_with_decap_any(entry, false) != SAI_STATUS_SUCCESS) {
