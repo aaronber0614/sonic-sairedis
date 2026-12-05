@@ -7638,6 +7638,44 @@ TEST_F(SwitchVppBridgePortProtectionVpp, HeldBackDecapIsAddedWhenTheProtectionPa
 }
 
 /*
+ * A protection path kept out of a route next hop's decap into another VRF
+ * gets the decap when that next hop goes.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, KeptOutProtectionPathGetsTheDecapWhenTheRouteNexthopGoes)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sid(m_decapEntry)));
+
+    auto otherMap = createMap(SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI);
+
+    createEncapMapEntry(m_vrB, 1000, otherMap);
+
+    sai_object_id_t routeNh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(1000, routeNh, REMOTE_ROUTER_MAC, createTunnelWithEncapMap(otherMap)));
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2", createPeerTunnel("10.0.0.2")));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(vppEntry()->members.empty());
+
+    // usable now, but the tunnel decapsulates into the other VRF
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, &m_decapEntry));
+    EXPECT_TRUE(vppEntry()->members.empty());
+
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(routeNh)));
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(memberTo("10.0.0.2"), vppEntry()->members[0]);
+    expectDecapInto(m_vrA);
+}
+
+/*
  * A tunnel's owners are keyed by next hop, so a route next hop cannot also
  * be a protection path.
  */

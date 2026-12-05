@@ -129,6 +129,10 @@ namespace saivs
         sai_status_t remove_tunnel_encap_nexthop(
                 _In_ const std::string& serializedObjectId);
 
+        // whether a tunnel of the next hop decapsulates into a VRF for it
+        bool nexthop_has_vxlan_decap(
+                _In_ sai_object_id_t nexthop_oid) const;
+
         /**
          * @brief Get the tunnel interface index based on the given nexthop OID.
          *

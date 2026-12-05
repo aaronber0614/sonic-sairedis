@@ -1652,6 +1652,24 @@ TunnelManager::create_tunnel_encap_nexthop(
     return tunnel_encap_nexthop_action(&tunnel_nh_obj, Action::CREATE);
 }
 
+bool
+TunnelManager::nexthop_has_vxlan_decap(
+                _In_ sai_object_id_t nexthop_oid) const
+{
+    SWSS_LOG_ENTER();
+
+    auto it = m_tunnel_encap_nexthop_map.find(nexthop_oid);
+    if (it == m_tunnel_encap_nexthop_map.end()) {
+        return false;
+    }
+    for (const auto& entry : it->second) {
+        if (entry.has_decap) {
+            return true;
+        }
+    }
+    return false;
+}
+
 sai_status_t
 TunnelManager::remove_tunnel_encap_nexthop(
                 _In_ const std::string& serializedObjectId)

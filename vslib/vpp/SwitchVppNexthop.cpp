@@ -304,6 +304,7 @@ sai_status_t SwitchVpp::removeNexthop(
     sai_status_t                    status;
 
     auto nh_obj = get_sai_object(SAI_OBJECT_TYPE_NEXT_HOP, serializedObjectId);
+    bool had_decap = false;
 
     if (!nh_obj) {
         SWSS_LOG_ERROR("Failed to find SAI_OBJECT_TYPE_NEXT_HOP SaiObject: %s", serializedObjectId.c_str());
@@ -314,11 +315,22 @@ sai_status_t SwitchVpp::removeNexthop(
             SWSS_LOG_ERROR("Missing SAI_NEXT_HOP_ATTR_TYPE in %s", serializedObjectId.c_str());
         }
         else if (attr.value.s32 == SAI_NEXT_HOP_TYPE_TUNNEL_ENCAP) {
+            sai_object_id_t nh_oid = SAI_NULL_OBJECT_ID;
+            sai_deserialize_object_id(serializedObjectId, nh_oid);
+            had_decap = m_tunnel_mgr.nexthop_has_vxlan_decap(nh_oid);
             CHECK_STATUS(m_tunnel_mgr.remove_tunnel_encap_nexthop(serializedObjectId));
         }
     }
 
-    return remove_internal(SAI_OBJECT_TYPE_NEXT_HOP, serializedObjectId);
+    status = remove_internal(SAI_OBJECT_TYPE_NEXT_HOP, serializedObjectId);
+
+    if (status == SAI_STATUS_SUCCESS && had_decap) {
+        // a protection path kept out of the tunnel's decap into another VRF
+        // can have it now
+        resyncBridgePortProtections();
+    }
+
+    return status;
 }
 
 sai_status_t
