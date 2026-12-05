@@ -315,7 +315,8 @@ static int test_protection_requests(void)
 /*
  * Classifier table create and delete put their tag on the wire: the late
  * reply to one that timed out writes no table index and completes nothing,
- * and each request's own reply completes it with VPP's result.
+ * and each request's own reply completes it with VPP's result, also when
+ * the generation of its context slot wraps.
  */
 static int test_classify_table_requests(void)
 {
@@ -357,6 +358,29 @@ static int test_classify_table_requests(void)
     if (vpp_classify_table_create(8, 4096, 0, 1, ~0u, 0, mask, sizeof(mask), &table_index) != 0 ||
         classify_requests != 4 || table_index != 42 || get_index_ptr(classify_sent_context))
         return 33;
+
+    /* the slot's generation wraps: a request on each side of the wrap is
+     * completed by its own reply and frees the slot */
+    uint32_t slot = classify_sent_context & VPP_CTX_INDEX_MASK;
+    idx_map.generation[slot] = VPP_CTX_GENERATION_MASK;
+    for (uint32_t generation = VPP_CTX_GENERATION_MASK, i = 0; i < 2; i++, generation = 0) {
+        table_index = ~0u;
+        if (vpp_classify_table_create(8, 4096, 0, 1, ~0u, 0, mask, sizeof(mask), &table_index) != 0 ||
+            table_index != 42 || (classify_sent_context & VPP_CTX_INDEX_MASK) != slot ||
+            classify_sent_context >> VPP_CTX_GENERATION_SHIFT != generation ||
+            (idx_map.index_map & (1u << slot)))
+            return 34;
+    }
+
+    /* with no context slot free, nothing is sent */
+    uint32_t held = idx_map.index_map;
+    unsigned int sent = classify_requests;
+    idx_map.index_map = ~0u;
+    table_index = 7;
+    if (vpp_classify_table_create(8, 4096, 0, 1, ~0u, 0, mask, sizeof(mask), &table_index) != -ENOMEM ||
+        vpp_classify_table_delete(5) != -ENOMEM || classify_requests != sent || table_index != 7)
+        return 35;
+    idx_map.index_map = held;
 
     vec_free(socket.socket_tx_buffer);
     vat_main.socket_client_main = NULL;

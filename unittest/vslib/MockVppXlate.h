@@ -346,7 +346,9 @@ struct VppMock
     /**
      * @brief The sw_if_index VPP decapsulates a VXLAN packet to local from
      * remote with vni to, by modelVxlanTunnelKeys: the tunnel to remote, or
-     * else the source-independent entry. ~0u when neither is there.
+     * else the source-independent entry. ~0u when neither is there, or when
+     * the tunnel to remote is another local VTEP's (IPv6 keys have no local
+     * address, and VPP then drops the packet).
      */
     uint32_t vxlanDecapLookup(const std::string& local, const std::string& remote, uint32_t vni) const;
 

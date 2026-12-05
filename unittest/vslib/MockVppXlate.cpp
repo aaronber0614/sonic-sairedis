@@ -168,10 +168,14 @@ uint32_t VppMock::vxlanDecapLookup(const std::string& local, const std::string& 
 {
     SWSS_LOG_ENTER();
     auto it = vxlanTunnelKeys.find(vxlanTunnelKey(local, remote, vni));
-    if (it == vxlanTunnelKeys.end())
+    if (it != vxlanTunnelKeys.end())
     {
-        it = vxlanTunnelKeys.find(vxlanWildcardKey(local, vni));
+        // an IPv6 key has no local address: VPP drops the packet if the
+        // tunnel it finds is another VTEP's, without trying the wildcard
+        auto t = vxlanTunnels.find(it->second);
+        return t == vxlanTunnels.end() || t->second.src == local ? it->second : ~0u;
     }
+    it = vxlanTunnelKeys.find(vxlanWildcardKey(local, vni));
     return it != vxlanTunnelKeys.end() ? it->second : ~0u;
 }
 
