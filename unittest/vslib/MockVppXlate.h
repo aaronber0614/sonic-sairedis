@@ -288,6 +288,11 @@ struct VppMock
     std::set<std::string> vxlanTunnelDelFailKeys;
     // the next vpp_vxlan_tunnel_add_del adds that fail, changing nothing
     unsigned int vxlanTunnelAddFailures = 0;
+    // with modelVxlanTunnelKeys, local addresses whose next add creates the
+    // tunnel but loses the reply
+    std::set<std::string> vxlanTunnelAddReplyLostSrcs;
+    // local addresses whose next tunnel output classify bind fails
+    std::set<std::string> outputGuardBindFailSrcs;
     int nbrAddDelResult = 0;
 
     /*

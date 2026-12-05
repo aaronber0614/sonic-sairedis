@@ -24,6 +24,11 @@ static unsigned int classify_requests;
 static uint32_t classify_sent_context;
 static int classify_reply_lost;
 
+/* the last sonic-ext feature query put on the wire, and whether its reply is lost */
+static unsigned int feature_requests;
+static uint32_t feature_sent_context;
+static int feature_reply_lost;
+
 void *__real__hash_set3(void *v, uword key, void *value, void *old_value);
 void *__real__hash_unset(void *v, uword key, void *old_value);
 
@@ -94,7 +99,7 @@ int __wrap_vl_socket_client_read(int wait)
     vl_api_create_subif_t *request = request_message;
     if (request == NULL) {
         /* WR() reads on for a reply that never comes */
-        assert(classify_reply_lost);
+        assert(classify_reply_lost || feature_reply_lost);
         return -1;
     }
     u16 msg_id = ntohs(request->_vl_msg_id);
@@ -143,6 +148,20 @@ int __wrap_vl_socket_client_read(int wait)
             reply.retval = htonl((uint32_t)reply_status);
             reply.new_table_index = htonl(table->is_add ? 42 : ~0u);
             vl_api_classify_add_del_table_reply_t_handler(&reply);
+        }
+    } else if (msg_id == (u16)(VL_API_SONIC_EXT_FEATURE_GET + sonic_ext_msg_id_base)) {
+        vl_api_sonic_ext_feature_get_t *get = request_message;
+        vl_api_sonic_ext_feature_get_reply_t reply = {0};
+        ++feature_requests;
+        feature_sent_context = get->context;
+        if (!feature_reply_lost) {
+            reply.context = late_context;
+            reply.enabled = 1;
+            vl_api_sonic_ext_feature_get_reply_t_handler(&reply);
+            assert(!vat_main.result_ready);
+            reply.context = get->context;
+            reply.retval = htonl((uint32_t)reply_status);
+            vl_api_sonic_ext_feature_get_reply_t_handler(&reply);
         }
     } else if (msg_id == VL_API_CREATE_SUBIF) {
         vl_api_create_subif_reply_t reply = {0};
@@ -388,6 +407,50 @@ static int test_classify_table_requests(void)
     return 0;
 }
 
+static int test_feature_queries(void)
+{
+    socket_client_main_t socket = {0};
+    socket.socket_enable = 1;
+    vat_main.socket_client_main = &socket;
+    vpp_client_init = 1;
+    sonic_ext_msg_id_base = 4000;
+
+    /* VPP's reply to a query is lost */
+    bool timed_out = false;
+    feature_reply_lost = 1;
+    if (vpp_sonic_ext_feature_get("l2-protection", &timed_out) != -99 || feature_requests != 1 ||
+        feature_sent_context == VPP_INVALID_CTX_INDEX || get_index_ptr(feature_sent_context))
+        return 40;
+    feature_reply_lost = 0;
+
+    /* it comes while the next query is pending, and writes and completes nothing */
+    late_context = feature_sent_context;
+    bool enabled = false;
+    reply_status = 0;
+    if (vpp_sonic_ext_feature_get("pbh", &enabled) != 0 || feature_requests != 2 ||
+        feature_sent_context == late_context || get_index_ptr(feature_sent_context) ||
+        !enabled || timed_out)
+        return 41;
+    late_context = VPP_INVALID_CTX_INDEX;
+
+    reply_status = -3;
+    if (vpp_sonic_ext_feature_get("pbh", &enabled) != -3 || feature_requests != 3 ||
+        get_index_ptr(feature_sent_context))
+        return 42;
+    reply_status = 0;
+
+    /* with no context slot free, nothing is sent */
+    uint32_t held = idx_map.index_map;
+    idx_map.index_map = ~0u;
+    if (vpp_sonic_ext_feature_get("pbh", &enabled) != -ENOMEM || feature_requests != 3)
+        return 43;
+    idx_map.index_map = held;
+
+    vec_free(socket.socket_tx_buffer);
+    vat_main.socket_client_main = NULL;
+    return 0;
+}
+
 int main(void)
 {
     vpp_sonic_ext_trim_counters_t expired = {0};
@@ -572,5 +635,8 @@ int main(void)
     rc = test_protection_requests();
     if (rc)
         return rc;
-    return test_classify_table_requests();
+    rc = test_classify_table_requests();
+    if (rc)
+        return rc;
+    return test_feature_queries();
 }

@@ -269,6 +269,12 @@ int __wrap_vpp_classify_set_interface_l2_tables_by_index(uint32_t sw_if_index, u
     }
     else
     {
+        auto t = vppMock().vxlanTunnels.find(sw_if_index);
+
+        if (t != vppMock().vxlanTunnels.end() && vppMock().outputGuardBindFailSrcs.erase(t->second.src))
+        {
+            return -1;
+        }
         vppMock().l2OutputTables[sw_if_index] = {ip4_table_index, ip6_table_index, other_table_index};
     }
     return 0;
@@ -470,6 +476,10 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
             if (tunnel->decap_any)
             {
                 mock.vxlanTunnelKeys[VppMock::vxlanWildcardKey(src, tunnel->vni)] = *sw_if_index;
+            }
+            if (mock.vxlanTunnelAddReplyLostSrcs.erase(src))
+            {
+                return -99;
             }
         }
         else
@@ -5411,6 +5421,151 @@ TEST_F(SwitchVppTunnelNexthop, RefusedIpv6TermTunnelDeleteKeepsItsIdOutOfUse)
     EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
     ASSERT_NE(~0u, term);
     EXPECT_NE(keptPlaceholder, vppMock().vxlanTunnels.at(term).dst);
+    EXPECT_EQ(term, vppMock().vxlanDecapLookup(vtep, "2001:db8:9::9", 2000));
+}
+
+/*
+ * VPP creates an IPv6 decap term's tunnel but its reply is lost. The term
+ * fails, and its ID, which names the tunnel's placeholder remote, is not used
+ * again: another VTEP's term for the VNI, and the failed VTEP's next one, get
+ * other placeholders, and VPP takes them.
+ */
+TEST_F(SwitchVppTunnelNexthop, LostIpv6TermTunnelAddReplyKeepsItsIdOutOfUse)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    const char *vteps[] = { "2001:db8:1:2::1", "2001:db8:1:3::1" };
+
+    for (const char *vtep: vteps)
+    {
+        sai_object_id_t v6Tunnel = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL, m_switchId);
+        sai_attribute_t tattrs[4];
+
+        tattrs[0].id = SAI_TUNNEL_ATTR_TYPE;
+        tattrs[0].value.s32 = SAI_TUNNEL_TYPE_VXLAN;
+        tattrs[1].id = SAI_TUNNEL_ATTR_ENCAP_SRC_IP;
+        tattrs[1].value.ipaddr.addr_family = SAI_IP_ADDR_FAMILY_IPV6;
+        ASSERT_EQ(1, inet_pton(AF_INET6, vtep, tattrs[1].value.ipaddr.addr.ip6));
+        tattrs[2].id = SAI_TUNNEL_ATTR_ENCAP_MAPPERS;
+        tattrs[2].value.objlist.count = 1;
+        tattrs[2].value.objlist.list = &m_encapMap;
+        tattrs[3].id = SAI_TUNNEL_ATTR_DECAP_MAPPERS;
+        tattrs[3].value.objlist.count = 1;
+        tattrs[3].value.objlist.list = &m_decapMap;
+        ASSERT_EQ(SAI_STATUS_SUCCESS,
+                m_sw->create_internal(SAI_OBJECT_TYPE_TUNNEL, sai_serialize_object_id(v6Tunnel), m_switchId, 4, tattrs));
+    }
+
+    auto termOf = [&](const char *vtep, uint32_t other) {
+        for (const auto& kv: vppMock().vxlanTunnels)
+        {
+            if (kv.first != other && kv.second.src == vtep)
+            {
+                return kv.first;
+            }
+        }
+        return ~0u;
+    };
+    sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+
+    vppMock().vxlanTunnelAddReplyLostSrcs.insert(vteps[0]);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+    ASSERT_TRUE(vppMock().vxlanTunnelAddReplyLostSrcs.empty());
+
+    // VPP still has the failed term's tunnel
+    const uint32_t lost = termOf(vteps[0], ~0u);
+
+    ASSERT_NE(~0u, lost);
+
+    const std::string placeholder = vppMock().vxlanTunnels.at(lost).dst;
+    const uint32_t other = termOf(vteps[1], ~0u);
+
+    EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
+    ASSERT_NE(~0u, other);
+    EXPECT_NE(placeholder, vppMock().vxlanTunnels.at(other).dst);
+    EXPECT_EQ(other, vppMock().vxlanDecapLookup(vteps[1], "2001:db8:9::9", 2000));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+
+    const uint32_t term = termOf(vteps[0], lost);
+
+    EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
+    ASSERT_NE(~0u, term);
+    EXPECT_NE(placeholder, vppMock().vxlanTunnels.at(term).dst);
+    EXPECT_EQ(term, vppMock().vxlanDecapLookup(vteps[0], "2001:db8:9::9", 2000));
+}
+
+/*
+ * An IPv6 decap term's output guard fails to bind, and VPP refuses the
+ * rollback's delete of the term's tunnel. The term's ID, which names the
+ * tunnel's placeholder remote, is not used again.
+ */
+TEST_F(SwitchVppTunnelNexthop, RefusedIpv6TermTunnelDeleteAfterGuardFailureKeepsItsIdOutOfUse)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    const std::string vtep = "2001:db8:1:2::1";
+    sai_object_id_t v6Tunnel = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_TUNNEL, m_switchId);
+    sai_attribute_t tattrs[4];
+
+    tattrs[0].id = SAI_TUNNEL_ATTR_TYPE;
+    tattrs[0].value.s32 = SAI_TUNNEL_TYPE_VXLAN;
+    tattrs[1].id = SAI_TUNNEL_ATTR_ENCAP_SRC_IP;
+    tattrs[1].value.ipaddr.addr_family = SAI_IP_ADDR_FAMILY_IPV6;
+    ASSERT_EQ(1, inet_pton(AF_INET6, vtep.c_str(), tattrs[1].value.ipaddr.addr.ip6));
+    tattrs[2].id = SAI_TUNNEL_ATTR_ENCAP_MAPPERS;
+    tattrs[2].value.objlist.count = 1;
+    tattrs[2].value.objlist.list = &m_encapMap;
+    tattrs[3].id = SAI_TUNNEL_ATTR_DECAP_MAPPERS;
+    tattrs[3].value.objlist.count = 1;
+    tattrs[3].value.objlist.list = &m_decapMap;
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+            m_sw->create_internal(SAI_OBJECT_TYPE_TUNNEL, sai_serialize_object_id(v6Tunnel), m_switchId, 4, tattrs));
+
+    auto termOtherThan = [&](uint32_t other) {
+        for (const auto& kv: vppMock().vxlanTunnels)
+        {
+            if (kv.first != other && kv.second.src == vtep)
+            {
+                return kv.first;
+            }
+        }
+        return ~0u;
+    };
+    sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+
+    const uint32_t first = termOtherThan(~0u);
+
+    ASSERT_NE(~0u, first);
+
+    const std::string placeholder = vppMock().vxlanTunnels.at(first).dst;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    ASSERT_EQ(0u, vppMock().vxlanTunnels.count(first));
+
+    // the next term takes the ID that went back
+    vppMock().outputGuardBindFailSrcs.insert(vtep);
+    vppMock().vxlanTunnelDelFailKeys.insert(vtep + "|" + placeholder + "|2000");
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+    ASSERT_TRUE(vppMock().outputGuardBindFailSrcs.empty());
+    vppMock().vxlanTunnelDelFailKeys.clear();
+
+    const uint32_t kept = termOtherThan(~0u);
+
+    ASSERT_NE(~0u, kept);
+    ASSERT_EQ(placeholder, vppMock().vxlanTunnels.at(kept).dst);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+
+    const uint32_t term = termOtherThan(kept);
+
+    EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
+    ASSERT_NE(~0u, term);
+    EXPECT_NE(placeholder, vppMock().vxlanTunnels.at(term).dst);
     EXPECT_EQ(term, vppMock().vxlanDecapLookup(vtep, "2001:db8:9::9", 2000));
 }
 
