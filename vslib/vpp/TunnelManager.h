@@ -485,11 +485,23 @@ namespace saivs
 
         std::map<L2TunnelKey, L2Tunnel> m_l2_tunnel_map;
 
-        // Whether a VXLAN tunnel of an L3 next hop or an L2VNI goes to dst_ip
-        // with vni, from any local address
-        bool has_vxlan_tunnel_to(
+        // Whether a VXLAN tunnel of an L3 next hop, an L2VNI or a decap term
+        // has the key VPP gives a tunnel from src_ip to dst_ip with vni on
+        // the UDP port: VPP's IPv4 key has the local address, its IPv6 key
+        // does not.
+        bool vxlan_tunnel_key_held(
+            _In_ const sai_ip_address_t& src_ip,
             _In_ const sai_ip_address_t& dst_ip,
-            _In_ uint32_t vni) const;
+            _In_ uint32_t vni,
+            _In_ uint16_t port) const;
+
+        // After a failed add of a tunnel no next hop, L2VNI or term holds,
+        // delete the tunnel by its key: VPP may have created it if only the
+        // reply was lost.
+        void remove_vxlan_tunnel_after_failed_add(
+            _In_ const sai_ip_address_t& src_ip,
+            _In_ const sai_ip_address_t& dst_ip,
+            _In_ vpp_vxlan_tunnel_t& req);
 
         // Drop one SAI tunnel's use of an L2 tunnel, and remove the VPP
         // tunnel once no SAI tunnel uses it.

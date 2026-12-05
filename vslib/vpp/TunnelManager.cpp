@@ -1093,8 +1093,14 @@ TunnelManager::acquire_shared_vxlan_encap(
             SWSS_LOG_NOTICE("Next hop %s sends through L2 VXLAN tunnel sw_if %u VNI %u",
                             sai_serialize_object_id(nexthop_oid).c_str(),
                             l2_data.sw_if_index, req.vni);
-        } else if (create_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data()) != SAI_STATUS_SUCCESS) {
-            return SAI_STATUS_FAILURE;
+        } else {
+            sai_status_t create_status = create_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data());
+            if (create_status != SAI_STATUS_SUCCESS) {
+                if (create_status != SAI_STATUS_ITEM_ALREADY_EXISTS) {
+                    remove_vxlan_tunnel_after_failed_add(src_ip, dst_ip, req);
+                }
+                return SAI_STATUS_FAILURE;
+            }
         }
         if (vrf) {
             if (create_vpp_vxlan_decap(tunnel_data) != SAI_STATUS_SUCCESS) {
@@ -1510,7 +1516,11 @@ TunnelManager::acquire_protection_vxlan_tunnel(
 
         // The neighbor and the interface MAC are for a route next hop that
         // later shares the tunnel; the protection node does not use them.
-        if (create_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data()) != SAI_STATUS_SUCCESS) {
+        sai_status_t create_status = create_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data());
+        if (create_status != SAI_STATUS_SUCCESS) {
+            if (create_status != SAI_STATUS_ITEM_ALREADY_EXISTS) {
+                remove_vxlan_tunnel_after_failed_add(src_ip, dst_ip, req);
+            }
             return SAI_STATUS_FAILURE;
         }
         if (create_vpp_vxlan_decap(tunnel_data) != SAI_STATUS_SUCCESS) {
@@ -2040,29 +2050,6 @@ TunnelManager::l2_tunnel_key(
     };
 
     return L2TunnelKey{ip_key(src_ip), ip_key(dst_ip), vni};
-}
-
-bool
-TunnelManager::has_vxlan_tunnel_to(
-    _In_ const sai_ip_address_t& dst_ip,
-    _In_ uint32_t vni) const
-{
-    SWSS_LOG_ENTER();
-
-    // The maps sort by (VNI, remote, local), so the first key at or after an
-    // empty local address is that of the first tunnel to dst_ip, if any
-    L2TunnelKey key = l2_tunnel_key(dst_ip, dst_ip, vni);
-    key.src.clear();
-
-    auto goes_to = [&](const L2TunnelKey& other) {
-        return other.vni == key.vni && other.dst == key.dst;
-    };
-    auto shared_it = m_shared_encap_tunnels.lower_bound(key);
-    if (shared_it != m_shared_encap_tunnels.end() && goes_to(shared_it->first)) {
-        return true;
-    }
-    auto l2_it = m_l2_tunnel_map.lower_bound(key);
-    return l2_it != m_l2_tunnel_map.end() && goes_to(l2_it->first);
 }
 
 std::string
@@ -2758,6 +2745,16 @@ TunnelManager::create_l2_vxlan_tunnel_for_vni(
         }
         if (!shares_l3) {
             remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
+        } else {
+            // VPP may have joined the shared tunnel if only the reply was
+            // lost, and would flood the VLAN to the peer. Its L3 side only
+            // sends, so L3 mode is how it was, as a tunnel delete leaves it.
+            if (set_sw_interface_l2_bridge_shg_by_index(
+                    tunnel_data.sw_if_index, vlan_id, false, VPP_API_PORT_TYPE_NORMAL,
+                    tunnel_data.l2_shg) != 0) {
+                SWSS_LOG_ERROR("Failed to take shared tunnel sw_if %u out of BD %u",
+                               tunnel_data.sw_if_index, vlan_id);
+            }
         }
         return SAI_STATUS_FAILURE;
     }
@@ -4016,6 +4013,86 @@ vxlan_decap_term_set_dst(_In_ const vpp_ip_addr_t& src, _In_ uint32_t bd_id, _Ou
     }
 }
 
+bool
+TunnelManager::vxlan_tunnel_key_held(
+    _In_ const sai_ip_address_t& src_ip,
+    _In_ const sai_ip_address_t& dst_ip,
+    _In_ uint32_t vni,
+    _In_ uint16_t port) const
+{
+    SWSS_LOG_ENTER();
+
+    const bool with_src = src_ip.addr_family == SAI_IP_ADDR_FAMILY_IPV4;
+    L2TunnelKey key = l2_tunnel_key(src_ip, dst_ip, vni);
+    const std::string src = key.src;
+
+    auto same_key = [&](const L2TunnelKey& other, uint16_t other_port) {
+        return other_port == port && (!with_src || other.src == src);
+    };
+
+    // The maps sort by (VNI, remote, local), so the keys at or after an empty
+    // local address are those of the tunnels to dst_ip
+    key.src.clear();
+    for (auto it = m_shared_encap_tunnels.lower_bound(key);
+         it != m_shared_encap_tunnels.end() && it->first.vni == vni && it->first.dst == key.dst; ++it) {
+        if (same_key(it->first, it->second.req.dst_port)) {
+            return true;
+        }
+    }
+    for (auto it = m_l2_tunnel_map.lower_bound(key);
+         it != m_l2_tunnel_map.end() && it->first.vni == vni && it->first.dst == key.dst; ++it) {
+        if (same_key(it->first, it->second.data.vxlan_port)) {
+            return true;
+        }
+    }
+
+    // A decap term's remote is the placeholder of its bridge domain ID
+    for (const auto& term : m_vxlan_decap_term_map) {
+        for (const auto& td : term.second) {
+            if (td.vni != vni || td.vxlan_port != port ||
+                td.src_ip.addr_family != src_ip.addr_family) {
+                continue;
+            }
+            sai_ip_address_t term_src = td.src_ip;
+            vpp_ip_addr_t vpp_src;
+            vpp_ip_addr_t vpp_placeholder;
+            sai_ip_address_t placeholder;
+
+            sai_ip_address_t_to_vpp_ip_addr_t(term_src, vpp_src);
+            vxlan_decap_term_set_dst(vpp_src, td.bd_id, vpp_placeholder);
+            vpp_ip_addr_t_to_sai_ip_address_t(vpp_placeholder, placeholder);
+
+            const L2TunnelKey term_key = l2_tunnel_key(term_src, placeholder, vni);
+            if (term_key.dst == key.dst && same_key(term_key, td.vxlan_port)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void
+TunnelManager::remove_vxlan_tunnel_after_failed_add(
+    _In_ const sai_ip_address_t& src_ip,
+    _In_ const sai_ip_address_t& dst_ip,
+    _In_ vpp_vxlan_tunnel_t& req)
+{
+    SWSS_LOG_ENTER();
+
+    // A held tunnel with the key means VPP refused the add, its reply lost
+    if (vxlan_tunnel_key_held(src_ip, dst_ip, req.vni, req.dst_port)) {
+        return;
+    }
+    // A decap_any tunnel would also hold the source-independent decap entry
+    // of the VNI that a decap term has, and drop what it decapsulates, as it
+    // is in no bridge domain. A retry would hit its key.
+    TunnelVPPData tunnel_data;
+    tunnel_data.sw_if_index = ~0u;
+    if (remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS) {
+        SWSS_LOG_ERROR("Failed to delete the VXLAN tunnel of a failed add for VNI %u", req.vni);
+    }
+}
+
 sai_status_t
 TunnelManager::create_vxlan_decap_term(
                     _In_  const sai_ip_address_t& vtep_ip,
@@ -4056,11 +4133,12 @@ TunnelManager::create_vxlan_decap_term(
         return SAI_STATUS_FAILURE;
     }
 
-    // The tunnel of a next hop or an L2VNI to the ID's placeholder has the
-    // key of the term's, from this local address at least, as VPP's IPv6
-    // key has none. VPP would refuse the term's add, and were that reply
-    // lost, the rollback would delete that tunnel by the key. The ID stays
-    // out of use, so install_l3_vxlan_decap_terms tries the next one.
+    // The tunnel of a next hop, an L2VNI or another term with the key the
+    // term's would have (VPP's IPv4 key has the local address, its IPv6 key
+    // does not, and both have the UDP port) makes VPP refuse the term's add,
+    // and were that reply lost, the rollback would delete that tunnel by the
+    // key. The ID stays out of use, so install_l3_vxlan_decap_terms tries
+    // the next one.
     {
         vpp_ip_addr_t src_addr;
         vpp_ip_addr_t placeholder;
@@ -4070,9 +4148,9 @@ TunnelManager::create_vxlan_decap_term(
         sai_ip_address_t_to_vpp_ip_addr_t(vtep_nc, src_addr);
         vxlan_decap_term_set_dst(src_addr, bd_id, placeholder);
         vpp_ip_addr_t_to_sai_ip_address_t(placeholder, placeholder_ip);
-        if (has_vxlan_tunnel_to(placeholder_ip, vni)) {
-            SWSS_LOG_ERROR("VXLAN decap term: a next hop or an L2VNI has a tunnel to "
-                           "the placeholder of ID %d for VNI %u; the ID is not used again",
+        if (vxlan_tunnel_key_held(vtep_ip, placeholder_ip, vni, m_vxlan_port)) {
+            SWSS_LOG_ERROR("VXLAN decap term: a tunnel held here has the key of the "
+                           "placeholder of ID %d for VNI %u; the ID is not used again",
                            bd_id, vni);
             return SAI_STATUS_ITEM_ALREADY_EXISTS;
         }
