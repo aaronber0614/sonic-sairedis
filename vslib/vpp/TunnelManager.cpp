@@ -3924,13 +3924,12 @@ TunnelManager::vxlan_secondary_vtep_local_receive(
  * and patch 0017 keys the source-independent entry of a decap_any tunnel on
  * (local, port/fib/vni) in the same table. So the IPv6 dst must not be an
  * address a real peer or VTEP can have, or the term blocks an EVPN tunnel to
- * that peer with TUNNEL_EXIST, and it should differ per local VTEP, since two
- * VTEPs can have a term for the same VNI. It is taken from the discard-only
- * prefix 100::/64 (RFC 6666), with the two halves of src XOR-ed into the
- * interface ID: never a real address, never multicast, IPv6-classified, and
- * never src. VTEPs that share their /64 or their interface ID get different
- * placeholders; two others get the same one only if their prefixes differ
- * exactly as their interface IDs do, and VPP then refuses the later term.
+ * that peer with TUNNEL_EXIST, and it must differ per term, since two VTEPs
+ * can have a term for the same VNI. It is the term's bridge domain ID in the
+ * discard-only prefix 100::/64 (RFC 6666): never a real address, never
+ * multicast, IPv6-classified, and never src. No two terms VPP may have get
+ * the same one, as an ID is not used again while VPP may still have the
+ * term's tunnel.
  *
  * IPv4 cannot use 0.0.0.0 either. VPP keys an IPv4 tunnel on
  * (remote | local << 32, port/fib/vni), and patch 0017 keys the
@@ -3949,20 +3948,18 @@ TunnelManager::vxlan_secondary_vtep_local_receive(
  * (src, vni) wildcard that patch 0017 registers on tunnel add.
  */
 static void
-vxlan_decap_term_set_dst(_In_ const vpp_ip_addr_t& src, _Out_ vpp_ip_addr_t& dst)
+vxlan_decap_term_set_dst(_In_ const vpp_ip_addr_t& src, _In_ uint32_t bd_id, _Out_ vpp_ip_addr_t& dst)
 {
     SWSS_LOG_ENTER();
 
     if (src.sa_family == AF_INET6) {
-        const uint8_t* s = src.addr.ip6.sin6_addr.s6_addr;
         uint8_t* d = dst.addr.ip6.sin6_addr.s6_addr;
+        const uint32_t id = htonl(bd_id);
 
         dst.sa_family = AF_INET6;
-        memset(d, 0, 8);
+        memset(d, 0, 16);
         d[0] = 0x01;                                   /* 100::/64 */
-        for (int i = 0; i < 8; i++) {
-            d[8 + i] = s[i] ^ s[8 + i];
-        }
+        memcpy(d + 12, &id, sizeof(id));
     } else {
         dst.sa_family = AF_INET;
         dst.addr.ip4.sin_addr.s_addr = htonl(0xF0000001);   /* 240.0.0.1 */
@@ -4031,7 +4028,10 @@ TunnelManager::create_vxlan_decap_term(
     // Rollback the BD/BVI state allocated so far. Used on any setup failure
     // before the decap tunnel is created (mirrors the checked ladder below).
     // The bridge domain is deleted only once the BVI join may have created it.
+    // The ID names the term's IPv6 tunnel too, so it stays out of use while
+    // VPP may still have that tunnel.
     bool bridge_created = false;
+    bool tunnel_kept = false;
     auto rollback_bd_bvi = [&]() {
         SWSS_LOG_ENTER();
         remove_decap_host_path(tunnel_data, hw_bvi_ifname);
@@ -4040,10 +4040,10 @@ TunnelManager::create_vxlan_decap_term(
         if (bridge_created && vpp_bridge_domain_add_del(bd_id, false) != 0) {
             gone = false;
         }
-        if (gone) {
+        if (gone && !tunnel_kept) {
             m_switch_db->dynamic_bd_id_pool.free(bd_id);
         } else {
-            SWSS_LOG_ERROR("VPP may still have %s or its bridge domain; "
+            SWSS_LOG_ERROR("VPP may still have %s, its bridge domain or its tunnel; "
                            "the ID is not used again", hw_bvi_ifname);
         }
     };
@@ -4118,7 +4118,7 @@ TunnelManager::create_vxlan_decap_term(
     req.decap_any = true;
     sai_ip_address_t vtep_ip_nc = vtep_ip;
     sai_ip_address_t_to_vpp_ip_addr_t(vtep_ip_nc, req.src_address);
-    vxlan_decap_term_set_dst(req.src_address, req.dst_address);
+    vxlan_decap_term_set_dst(req.src_address, bd_id, req.dst_address);
 
     if (create_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS) {
         SWSS_LOG_ERROR("VXLAN decap term: failed to create tunnel for VNI %u", vni);
@@ -4136,7 +4136,7 @@ TunnelManager::create_vxlan_decap_term(
                                       0 /* output miss: drop */, mask,
                                       sizeof(mask), &table_index) != 0) {
             SWSS_LOG_ERROR("VXLAN decap term: failed to create output guard for VNI %u", vni);
-            remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
+            tunnel_kept = remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS;
             rollback_bd_bvi();
             return SAI_STATUS_FAILURE;
         }
@@ -4145,7 +4145,7 @@ TunnelManager::create_vxlan_decap_term(
                 table_index, false /* output */) != 0) {
             SWSS_LOG_ERROR("VXLAN decap term: failed to bind output guard for VNI %u", vni);
             vpp_classify_table_delete(table_index);
-            remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
+            tunnel_kept = remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS;
             rollback_bd_bvi();
             return SAI_STATUS_FAILURE;
         }
@@ -4165,7 +4165,7 @@ TunnelManager::create_vxlan_decap_term(
                                             VPP_API_PORT_TYPE_NORMAL) != 0) {
         SWSS_LOG_ERROR("VXLAN decap term: failed to bridge tunnel for VNI %u", vni);
         remove_output_guard();
-        remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
+        tunnel_kept = remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS;
         rollback_bd_bvi();
         return SAI_STATUS_FAILURE;
     }
@@ -4177,7 +4177,7 @@ TunnelManager::create_vxlan_decap_term(
         set_sw_interface_l2_bridge_by_index(tunnel_data.sw_if_index, bd_id, false,
                                             VPP_API_PORT_TYPE_NORMAL);
         remove_output_guard();
-        remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
+        tunnel_kept = remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS;
         rollback_bd_bvi();
         return SAI_STATUS_FAILURE;
     }
@@ -4209,7 +4209,7 @@ TunnelManager::remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data)
     req.decap_next_index = ~0;
     sai_ip_address_t src_nc = tunnel_data.src_ip;
     sai_ip_address_t_to_vpp_ip_addr_t(src_nc, req.src_address);
-    vxlan_decap_term_set_dst(req.src_address, req.dst_address);
+    vxlan_decap_term_set_dst(req.src_address, tunnel_data.bd_id, req.dst_address);
 
     set_sw_interface_l2_bridge_by_index(tunnel_data.sw_if_index, tunnel_data.bd_id,
                                         false, VPP_API_PORT_TYPE_NORMAL);
@@ -4219,12 +4219,16 @@ TunnelManager::remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data)
         vpp_classify_table_delete(tunnel_data.l2_output_drop_table_index);
     }
     tunnel_data.l2_output_drop_table_index = ~0u;
-    remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
+    // the ID names the tunnel's IPv6 placeholder, so it stays out of use
+    // while VPP may still have the tunnel
+    bool gone = remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) == SAI_STATUS_SUCCESS;
 
     // Delete the BVI + bridge domain.
     snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", tunnel_data.bd_id);
     remove_decap_host_path(tunnel_data, hw_bvi_ifname);
-    bool gone = delete_bvi_interface(hw_bvi_ifname) == 0;
+    if (delete_bvi_interface(hw_bvi_ifname) != 0) {
+        gone = false;
+    }
     refresh_interfaces_list();
     if (vpp_bridge_domain_add_del(tunnel_data.bd_id, false) != 0) {
         gone = false;
@@ -4232,7 +4236,7 @@ TunnelManager::remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data)
     if (gone) {
         m_switch_db->dynamic_bd_id_pool.free(tunnel_data.bd_id);
     } else {
-        SWSS_LOG_ERROR("VPP may still have %s or its bridge domain; "
+        SWSS_LOG_ERROR("VPP may still have %s, its bridge domain or its tunnel; "
                        "the ID is not used again", hw_bvi_ifname);
     }
 

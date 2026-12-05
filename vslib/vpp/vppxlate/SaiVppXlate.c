@@ -801,6 +801,8 @@ do {                                                            \
 #define VPP_MAX_CTX 16
 #define VPP_CTX_INDEX_MASK 0xff
 #define VPP_CTX_GENERATION_SHIFT 8
+/* The generation bits a context carries above its index. */
+#define VPP_CTX_GENERATION_MASK (0xffffffffu >> VPP_CTX_GENERATION_SHIFT)
 /* Context index 0 is reserved to mean "no/invalid context"; valid indices are 1..VPP_MAX_CTX-1. */
 #define VPP_INVALID_CTX_INDEX 0
 typedef struct _vpp_index_map_ {
@@ -992,7 +994,9 @@ static void release_index (uint32_t context)
 
     idx_map.ptr[idx] = (uintptr_t) NULL;
     idx_map.index_map &= ~((uint32_t)(1 << idx));
-    idx_map.generation[idx]++;
+    /* wrap within the bits a context carries, so that a context taken after
+     * the wrap still matches its slot */
+    idx_map.generation[idx] = (idx_map.generation[idx] + 1) & VPP_CTX_GENERATION_MASK;
 }
 
 static uintptr_t get_index_ptr (uint32_t context)
