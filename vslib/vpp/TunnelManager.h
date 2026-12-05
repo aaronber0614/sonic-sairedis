@@ -488,7 +488,8 @@ namespace saivs
         // Whether a VXLAN tunnel of an L3 next hop, an L2VNI or a decap term
         // has the key VPP gives a tunnel from src_ip to dst_ip with vni on
         // the UDP port: VPP's IPv4 key has the local address, its IPv6 key
-        // does not.
+        // does not. An IPv6 decap_any tunnel also has the key of a tunnel to
+        // its local address, that of its source-independent decap entry.
         bool vxlan_tunnel_key_held(
             _In_ const sai_ip_address_t& src_ip,
             _In_ const sai_ip_address_t& dst_ip,

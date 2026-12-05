@@ -211,7 +211,8 @@ TunnelManager::set_vxlan_port(const sai_attribute_t* attr)
 {
     SWSS_LOG_ENTER();
 
-    m_vxlan_port = attr->value.u16;
+    // VPP makes a tunnel with port 0 on the default port, and keys it so
+    m_vxlan_port = attr->value.u16 ? attr->value.u16 : 4789;
 }
 
 sai_status_t
@@ -4030,6 +4031,17 @@ TunnelManager::vxlan_tunnel_key_held(
         return other_port == port && (!with_src || other.src == src);
     };
 
+    // VPP keys the source-independent decap entry of an IPv6 decap_any
+    // tunnel like a tunnel to its local address
+    if (!with_src) {
+        for (const auto& kv : m_shared_encap_tunnels) {
+            if (kv.first.vni == vni && kv.first.src == key.dst && kv.second.req.decap_any &&
+                kv.second.req.dst_port == port) {
+                return true;
+            }
+        }
+    }
+
     // The maps sort by (VNI, remote, local), so the keys at or after an empty
     // local address are those of the tunnels to dst_ip
     key.src.clear();
@@ -4064,6 +4076,10 @@ TunnelManager::vxlan_tunnel_key_held(
 
             const L2TunnelKey term_key = l2_tunnel_key(term_src, placeholder, vni);
             if (term_key.dst == key.dst && same_key(term_key, td.vxlan_port)) {
+                return true;
+            }
+            // a term is decap_any
+            if (!with_src && term_key.src == key.dst) {
                 return true;
             }
         }
