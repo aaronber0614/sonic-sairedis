@@ -657,10 +657,14 @@ TunnelManager::recreate_vpp_vxlan_encap_with_decap_any(
             for (auto* shared : shared_entries) {
                 shared->req.decap_any = old_decap_any;
                 shared->tunnel_data.sw_if_index = entry.tunnel_data.sw_if_index;
+                shared->tunnel_data.has_encap_router_mac = entry.tunnel_data.has_encap_router_mac;
+                shared->tunnel_data.encap_router_mac = entry.tunnel_data.encap_router_mac;
             }
             if (shared_it != m_shared_encap_tunnels.end()) {
                 shared_it->second.req.decap_any = old_decap_any;
                 shared_it->second.tunnel_data.sw_if_index = entry.tunnel_data.sw_if_index;
+                shared_it->second.tunnel_data.has_encap_router_mac = entry.tunnel_data.has_encap_router_mac;
+                shared_it->second.tunnel_data.encap_router_mac = entry.tunnel_data.encap_router_mac;
             }
             m_switch_db->reattachRoutesForNexthops(detached_routes);
         } else {
@@ -1797,6 +1801,21 @@ TunnelManager::remove_vpp_vxlan_encap(
             req.vni, sw_if_index, vpp_status);
     if (vpp_status != 0) {
         SWSS_LOG_ERROR("Failed to delete vxlan tunnel");
+        // The tunnel stays, so it keeps its inner destination MAC
+        if (!skip_neighbor) {
+            int neighbor_status;
+            if (req.dst_address.sa_family == AF_INET6) {
+                neighbor_status = ip6_nbr_add_del(NULL, tunnel_data.sw_if_index, &req.dst_address.addr.ip6,
+                                                  false, true/*no_fib_entry*/, dst_mac.data(), 1);
+            } else {
+                neighbor_status = ip4_nbr_add_del(NULL, tunnel_data.sw_if_index, &req.dst_address.addr.ip4,
+                                                  false, true/*no_fib_entry*/, dst_mac.data(), 1);
+            }
+            if (neighbor_status != 0) {
+                SWSS_LOG_ERROR("Failed to restore inner destination MAC on VXLAN tunnel sw_if %u",
+                               tunnel_data.sw_if_index);
+            }
+        }
         return SAI_STATUS_FAILURE;
     }
     return SAI_STATUS_SUCCESS;
