@@ -8750,6 +8750,43 @@ class SwitchVppBridgePortProtectionVpp : public SwitchVppTunnelNexthop
             return vlan;
         }
 
+        // a router interface for the VLAN, in vr
+        sai_object_id_t createSvi(
+                sai_object_id_t vr,
+                sai_object_id_t vlan)
+        {
+            SWSS_LOG_ENTER();
+
+            sai_attribute_t attrs[3];
+
+            attrs[0].id = SAI_ROUTER_INTERFACE_ATTR_TYPE;
+            attrs[0].value.s32 = SAI_ROUTER_INTERFACE_TYPE_VLAN;
+            attrs[1].id = SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID;
+            attrs[1].value.oid = vr;
+            attrs[2].id = SAI_ROUTER_INTERFACE_ATTR_VLAN_ID;
+            attrs[2].value.oid = vlan;
+
+            auto rif = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_ROUTER_INTERFACE, m_switchId);
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS,
+                    m_sw->create(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid(rif), m_switchId, 3, attrs));
+
+            return rif;
+        }
+
+        sai_object_id_t createRoutedVlan(
+                sai_object_id_t vr,
+                uint16_t vlanId)
+        {
+            SWSS_LOG_ENTER();
+
+            auto vlan = createVlan(vlanId);
+
+            createSvi(vr, vlan);
+
+            return vlan;
+        }
+
         // the P2P tunnel orchagent creates to a remote VTEP for its protection
         // next hop; it decapsulates with m_decapMap unless given
         sai_object_id_t createPeerTunnel(
@@ -11480,6 +11517,64 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedUpgradeLeavesEveryNexthopOfTheTun
 }
 
 /*
+ * VPP makes the tunnel with decap_any, but the reply is lost: that tunnel
+ * goes again, with its source-independent entry, and the tunnel is put back
+ * without decap_any. When VPP then refuses the upgrade and the reply to the
+ * restore is lost, the restored tunnel goes as well, so the next hop is left
+ * without one.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, LostUpgradeOrRestoreReplyLeavesNoTunnelBehind)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    const char *vtep = "2001:db8:1:2::3";
+    const char *peer = "2001:db8:9::2";
+    const std::string wildcard = VppMock::vxlanWildcardKey(vtep, 1000, 4789);
+
+    sai_object_id_t sendNh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+              createIpv6Nexthop(1000, sendNh, createIpv6P2pVtep(vtep, peer, false), peer, REMOTE_ROUTER_MAC));
+    ASSERT_NE(~0u, vxlanTunnelTo(peer));
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop(peer, createPeerTunnel(peer, vtep)));
+
+    vppMock().vxlanTunnelAddReplyLostSrcs.insert(vtep);
+    vppMock().deletedVxlanTunnels.clear();
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_TRUE(vppMock().vxlanTunnelAddReplyLostSrcs.empty());
+    EXPECT_EQ(2u, vppMock().deletedVxlanTunnels.size());
+    ASSERT_EQ(1u, vppMock().vxlanTunnels.size());
+    ASSERT_NE(~0u, vxlanTunnelTo(peer));
+    EXPECT_FALSE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
+    EXPECT_EQ(0u, vppMock().vxlanTunnelKeys.count(wildcard));
+    EXPECT_TRUE(unprotected(PORT_SW_IF_INDEX));
+
+    vppMock().vxlanTunnelAddFailures = 1;
+    vppMock().vxlanTunnelAddReplyLostSrcs.insert(vtep);
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(0u, vppMock().vxlanTunnelAddFailures);
+    EXPECT_TRUE(vppMock().vxlanTunnelAddReplyLostSrcs.empty());
+    EXPECT_TRUE(vppMock().vxlanTunnels.empty());
+    EXPECT_EQ(~0u, vxlanTunnelTo(peer));
+
+    uint32_t sw_if_index = 0;
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->m_tunnel_mgr.get_tunnel_if(sendNh, m_vrA, sw_if_index));
+    EXPECT_EQ(~0u, sw_if_index);
+
+    vppMock().deletedVxlanTunnels.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sid(sendNh)));
+    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_TRUE(vppMock().vxlanTunnels.at(vxlanTunnelTo(peer)).decapAny);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+}
+
+/*
  * A next hop left without a tunnel holds no key: a tunnel with that IPv6 key
  * from another VTEP whose create reply is lost is deleted, as with no such
  * next hop.
@@ -12583,7 +12678,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, VlanMembershipRepushesProtection)
     auto before = *vppEntry();
     auto sets = vppMock().l2ProtSetCalls;
 
-    addVlanMember(createVlan(200), m_bp);
+    addVlanMember(createRoutedVlan(m_vrA, 200), m_bp);
 
     EXPECT_EQ(sets + 1, vppMock().l2ProtSetCalls);
     EXPECT_EQ(before.members, vppEntry()->members);
@@ -12600,7 +12695,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, VlanMembershipRepushesProtection)
     EXPECT_NE(SAI_STATUS_SUCCESS, createGroupMember(group, createProtectionNexthop("10.0.0.3"), member));
     EXPECT_EQ(sets + 1, vppMock().l2ProtSetCalls);
 
-    addVlanMember(createVlan(400), m_bp);
+    addVlanMember(createRoutedVlan(m_vrA, 400), m_bp);
 
     EXPECT_EQ(sets + 2, vppMock().l2ProtSetCalls);
     EXPECT_EQ(before.members, vppEntry()->members);
@@ -12664,6 +12759,128 @@ TEST_F(SwitchVppBridgePortProtectionVpp, VlansInTwoVrfsLeaveTheProtectionWithout
     EXPECT_TRUE(vppEntry()->members.empty());
     EXPECT_FALSE(tunnelUp("10.0.0.2", 1000));
     EXPECT_FALSE(tunnelUp("10.0.0.2", 2000));
+}
+
+/*
+ * A sync that fails as the port's VLANs come to be routed in two VRFs leaves
+ * VPP without the members too: a forced one, after a VLAN member, pushes the
+ * entry kept without them, and so does one after an SVI goes, which would
+ * leave VPP's entry as it was otherwise.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, FailedSyncIntoTwoVrfsLeavesTheProtectionWithoutAMember)
+{
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setSwitchover());
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_TRUE(vppEntry()->active);
+    ASSERT_EQ(1u, vppEntry()->members.size());
+
+    sai_object_id_t rifB = SAI_NULL_OBJECT_ID;
+    sai_attribute_t attr;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 300, nullptr, &rifB));
+
+    attr.id = SAI_ROUTER_INTERFACE_ATTR_VLAN_ID;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid(rifB), 1, &attr));
+
+    // VPP applies the entry without members, but its reply is lost
+    vppMock().l2ProtSetScript = { { -99, true }, { 0, true } };
+
+    auto memberB = addVlanMember(attr.value.oid, m_bp);
+
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(vppEntry()->active);
+    EXPECT_TRUE(vppEntry()->members.empty());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_VLAN_MEMBER, sid(memberB)));
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 1000), vppEntry()->members[0].first);
+
+    // a VLAN of the port whose SVI goes, leaving it in the default VRF; VPP
+    // refuses the entry without members
+    auto vlan = createVlan(400);
+    auto svi = createSvi(m_vrA, vlan);
+
+    addVlanMember(vlan, m_bp);
+    ASSERT_EQ(1u, vppEntry()->members.size());
+
+    vppMock().l2ProtSetScript = { { -EIO, false }, { 0, true } };
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid(svi)));
+
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(vppEntry()->active);
+    EXPECT_TRUE(vppEntry()->members.empty());
+}
+
+/*
+ * A VLAN of the port with no SVI counts as in the default VRF, as a port with
+ * none is: beside a VLAN routed in another VRF, it leaves the entry without a
+ * member until it gets an SVI in that VRF, and beside VLANs routed in the
+ * default VRF it changes nothing until it gets an SVI in another VRF.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, AVlanWithoutAnSviCountsAsInTheDefaultVrf)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+
+    auto vlan = createVlan(500);
+    auto member = addVlanMember(vlan, m_bp);
+
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(vppEntry()->members.empty());
+    EXPECT_FALSE(tunnelUp("10.0.0.2", 1000));
+
+    auto svi = createSvi(m_vrA, vlan);
+
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 1000), vppEntry()->members[0].first);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid(svi)));
+    EXPECT_TRUE(vppEntry()->members.empty());
+    EXPECT_FALSE(tunnelUp("10.0.0.2", 1000));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_VLAN_MEMBER, sid(member)));
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 1000), vppEntry()->members[0].first);
+
+    // the port in the default VRF, with an L3VNI of its own
+    ASSERT_EQ(0, m_sw->vpp_add_ip_vrf(m_defaultVr, 0));
+    createEncapMapEntry(m_defaultVr, 3000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_defaultVr, 3000));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_VLAN_MEMBER, sid(m_member)));
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 3000), vppEntry()->members[0].first);
+
+    addVlanMember(vlan, m_bp);
+    addVlanMember(createRoutedVlan(m_defaultVr, 600), m_bp);
+
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 3000), vppEntry()->members[0].first);
+
+    // an SVI in another VRF takes the port into two VRFs, and its removal back
+    svi = createSvi(m_vrA, vlan);
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(vppEntry()->members.empty());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid(svi)));
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 3000), vppEntry()->members[0].first);
 }
 
 /*
