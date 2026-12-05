@@ -147,9 +147,13 @@ struct VppMock
     int mtuResult = 0;
     int mplsResult = 0;
     int adminResult = 0;
+    // interfaces VPP refuses to bring up
+    std::set<std::string> adminUpFailures;
     int deleteResult = 0;
-    // create_bvi_interface() result while nonzero
-    int bviCreateResult = 0;
+    // vpp_bridge_domain_add_del() result for a delete
+    int bdDelResult = 0;
+    // VPP creates the BVI but create_bvi_interface() times out on the reply
+    bool bviCreateReplyLost = false;
     // ip_vrf_del() result for the address family that fails, IPv4 or IPv6
     int vrfDelResult = 0;
     bool vrfDelFailsIpv6 = false;

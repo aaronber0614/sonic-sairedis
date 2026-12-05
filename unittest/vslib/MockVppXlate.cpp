@@ -613,16 +613,12 @@ extern "C" int __wrap_create_bvi_interface(uint8_t *mac_address, uint32_t instan
 {
     SWSS_LOG_ENTER();
     ++vppMock().interfaceCreates;
-    if (vppMock().bviCreateResult != 0)
-    {
-        return vppMock().bviCreateResult;
-    }
     if (!vppMock().interfaces.insert("bvi" + std::to_string(instance)).second)
     {
         return -1;
     }
     vppMock().calls.push_back({"create_bvi_interface", macStr(mac_address), instance, 0, true});
-    return 0;
+    return vppMock().bviCreateReplyLost ? -99 : 0;
 }
 
 extern "C" int __wrap_delete_bvi_interface(const char *name)
@@ -873,7 +869,11 @@ int __wrap_interface_set_state(const char *hwif_name, bool is_up)
 
     auto dot = name.rfind('.');
 
-    if (ret == 0 && is_up && dot != std::string::npos && !vppMock().isAdminUp(name.substr(0, dot)))
+    if (ret == 0 && is_up && vppMock().adminUpFailures.count(name))
+    {
+        ret = -1;
+    }
+    else if (ret == 0 && is_up && dot != std::string::npos && !vppMock().isAdminUp(name.substr(0, dot)))
     {
         ret = -1;
     }
@@ -1062,6 +1062,10 @@ int __wrap_bridge_domain_get_member_count(uint32_t bd_id, uint32_t *member_count
 
 int __wrap_vpp_bridge_domain_add_del(uint32_t bridge_id, bool is_add) {
     SWSS_LOG_ENTER();
+    if (!is_add && vppMock().bdDelResult != 0)
+    {
+        return vppMock().bdDelResult;
+    }
     if (!is_add)
     {
         vppMock().bdMembers.erase(bridge_id);
