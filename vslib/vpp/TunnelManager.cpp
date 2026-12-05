@@ -1836,6 +1836,9 @@ TunnelManager::create_vpp_vxlan_decap(
     vpp_ip_route_t              bvi_ip_prefix;
     uint32_t                    tunnel_if_index = tunnel_data.sw_if_index;
 
+    // A failed create leaves bd_id 0, never a freed ID another decap may
+    // take, which remove_vpp_vxlan_decap would then delete
+    tunnel_data.bd_id = 0;
     //allocate bridge domain ID
     int bd_id = m_switch_db->dynamic_bd_id_pool.alloc();
     if (bd_id == -1) {
@@ -1851,6 +1854,7 @@ TunnelManager::create_vpp_vxlan_decap(
     if (vpp_status != 0) {
         SWSS_LOG_ERROR("Failed to create bvi interface");
         m_switch_db->dynamic_bd_id_pool.free(bd_id);
+        tunnel_data.bd_id = 0;
         return SAI_STATUS_FAILURE;
     }
     tunnel_data.decap_router_mac = router_mac;
@@ -1863,6 +1867,8 @@ TunnelManager::create_vpp_vxlan_decap(
             vpp_bridge_domain_add_del(tunnel_data.bd_id, false);
         }
         m_switch_db->dynamic_bd_id_pool.free(bd_id);
+        tunnel_data.bd_id = 0;
+        tunnel_data.has_decap_router_mac = false;
         refresh_interfaces_list();
         return SAI_STATUS_FAILURE;
     };
@@ -1944,6 +1950,11 @@ TunnelManager::remove_vpp_vxlan_decap(
     SWSS_LOG_ENTER();
 
     char                        hw_bvi_ifname[32];
+
+    // no decap, as after a failed restore of one
+    if (tunnel_data.bd_id == 0) {
+        return SAI_STATUS_SUCCESS;
+    }
 
     snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", tunnel_data.bd_id);
 
@@ -2232,7 +2243,7 @@ TunnelManager::install_pending_decap_host_paths(
     }
 
     auto lacks_host_path = [vr_oid](const TunnelVPPData& td) {
-        return td.decap_host_if.empty() && td.ip_vrf && td.ip_vrf->m_vrf_id != 0 &&
+        return td.bd_id != 0 && td.decap_host_if.empty() && td.ip_vrf && td.ip_vrf->m_vrf_id != 0 &&
                td.ip_vrf->m_obj_id == vr_oid;
     };
 
