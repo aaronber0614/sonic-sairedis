@@ -29,6 +29,10 @@ static unsigned int feature_requests;
 static uint32_t feature_sent_context;
 static int feature_reply_lost;
 
+/* VXLAN tunnel requests put on the wire, and whether the last was an add */
+static unsigned int vxlan_requests;
+static uint8_t vxlan_sent_is_add;
+
 void *__real__hash_set3(void *v, uword key, void *value, void *old_value);
 void *__real__hash_unset(void *v, uword key, void *old_value);
 
@@ -163,6 +167,14 @@ int __wrap_vl_socket_client_read(int wait)
             reply.retval = htonl((uint32_t)reply_status);
             vl_api_sonic_ext_feature_get_reply_t_handler(&reply);
         }
+    } else if (msg_id == (u16)(VL_API_VXLAN_ADD_DEL_TUNNEL_V3 + vxlan_msg_id_base)) {
+        vl_api_vxlan_add_del_tunnel_v3_t *tunnel = request_message;
+        vl_api_vxlan_add_del_tunnel_v3_reply_t reply = {0};
+        ++vxlan_requests;
+        vxlan_sent_is_add = tunnel->is_add;
+        reply.retval = htonl((uint32_t)reply_status);
+        reply.sw_if_index = htonl(tunnel->is_add && reply_status == 0 ? 77 : ~0u);
+        vl_api_vxlan_add_del_tunnel_v3_reply_t_handler(&reply);
     } else if (msg_id == VL_API_CREATE_SUBIF) {
         vl_api_create_subif_reply_t reply = {0};
         reply.context = request->context;
@@ -451,6 +463,50 @@ static int test_feature_queries(void)
     return 0;
 }
 
+/*
+ * VPP refuses to add a VXLAN tunnel whose key it has with TUNNEL_EXIST,
+ * which the caller must see: the tunnel is another's, not one it made. A
+ * delete of a tunnel VPP doesn't have is done.
+ */
+static int test_vxlan_tunnel_requests(void)
+{
+    socket_client_main_t socket = {0};
+    socket.socket_enable = 1;
+    vat_main.socket_client_main = &socket;
+    vpp_client_init = 1;
+    vxlan_msg_id_base = 5000;
+
+    vpp_vxlan_tunnel_t tunnel;
+    uint32_t sw_if_index = ~0u;
+
+    memset(&tunnel, 0, sizeof(tunnel));
+    tunnel.src_address.sa_family = AF_INET;
+    tunnel.dst_address.sa_family = AF_INET;
+    tunnel.src_port = 4789;
+    tunnel.dst_port = 4789;
+    tunnel.vni = 2000;
+    tunnel.instance = ~0u;
+    tunnel.decap_next_index = ~0u;
+
+    reply_status = VNET_API_ERROR_TUNNEL_EXIST;
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != VPP_VXLAN_TUNNEL_EXIST ||
+        vxlan_requests != 1 || !vxlan_sent_is_add)
+        return 50;
+
+    reply_status = VNET_API_ERROR_NO_SUCH_ENTRY;
+    if (vpp_vxlan_tunnel_add_del(&tunnel, false, &sw_if_index) != 0 ||
+        vxlan_requests != 2 || vxlan_sent_is_add)
+        return 51;
+
+    reply_status = 0;
+    if (vpp_vxlan_tunnel_add_del(&tunnel, true, &sw_if_index) != 0 || sw_if_index != 77)
+        return 52;
+
+    vec_free(socket.socket_tx_buffer);
+    vat_main.socket_client_main = NULL;
+    return 0;
+}
+
 int main(void)
 {
     vpp_sonic_ext_trim_counters_t expired = {0};
@@ -636,6 +692,9 @@ int main(void)
     if (rc)
         return rc;
     rc = test_classify_table_requests();
+    if (rc)
+        return rc;
+    rc = test_vxlan_tunnel_requests();
     if (rc)
         return rc;
     return test_feature_queries();

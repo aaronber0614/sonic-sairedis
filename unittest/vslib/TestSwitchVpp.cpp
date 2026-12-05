@@ -466,6 +466,11 @@ int __wrap_vpp_vxlan_tunnel_add_del(vpp_vxlan_tunnel_t *tunnel, bool is_add, uin
             if (mock.vxlanTunnelKeys.count(vppKey))
             {
                 mock.refusedVxlanTunnelAdds++;
+                if (mock.vxlanTunnelRefusalRepliesLost > 0)
+                {
+                    mock.vxlanTunnelRefusalRepliesLost--;
+                    return -99;
+                }
                 return -75; // VNET_API_ERROR_TUNNEL_EXIST
             }
             *sw_if_index = g_nextSwIfIndex++;
@@ -5663,9 +5668,11 @@ TEST_F(SwitchVppTunnelNexthop, FailedIpv4TermLeavesTheTunnelOfAnotherForTheVni)
 
 /*
  * A next hop to a class E peer has the VXLAN key of the placeholder remote the
- * VTEP's next IPv4 term for its VNI gets, so VPP refuses the term's tunnel as
- * a duplicate. The term leaves the next hop's tunnel and its route alone,
- * keeps that ID out of use, and takes the next one.
+ * VTEP's next IPv4 term for its VNI gets. VPP would refuse the term's tunnel
+ * as a duplicate, and were that reply lost, the term's rollback would delete
+ * the next hop's tunnel by its key. The term doesn't ask VPP: it leaves the
+ * next hop's tunnel and its route alone, keeps that ID out of use, and takes
+ * the next one.
  */
 TEST_F(SwitchVppTunnelNexthop, Ipv4DecapTermLeavesATunnelWithTheKeyOfItsPlaceholder)
 {
@@ -5706,10 +5713,12 @@ TEST_F(SwitchVppTunnelNexthop, Ipv4DecapTermLeavesATunnelWithTheKeyOfItsPlacehol
     ASSERT_EQ((std::vector<uint32_t>{nhTunnel}), vppMock().fibRoutePaths.at(routeKey));
 
     vppMock().deletedVxlanTunnels.clear();
+    vppMock().vxlanTunnelRefusalRepliesLost = 1;
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
 
-    EXPECT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
+    EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
+    vppMock().vxlanTunnelRefusalRepliesLost = 0;
     EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
     EXPECT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", peer, 2000));
     EXPECT_EQ((std::vector<uint32_t>{nhTunnel}), vppMock().fibRoutePaths.at(routeKey));
@@ -5729,6 +5738,208 @@ TEST_F(SwitchVppTunnelNexthop, Ipv4DecapTermLeavesATunnelWithTheKeyOfItsPlacehol
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
     EXPECT_EQ((std::vector<uint32_t>{nhTunnel, term}), vppMock().deletedVxlanTunnels);
+    EXPECT_TRUE(vppMock().vxlanTunnels.empty());
+}
+
+/*
+ * VPP has a tunnel with the key of the placeholder the VTEP's next IPv4 term
+ * for its VNI gets that no next hop or L2VNI holds, as when the reply to its
+ * add was lost. VPP refuses the term's tunnel as a duplicate; the term leaves
+ * that tunnel alone, and its ID stays out of use while it may be there.
+ */
+TEST_F(SwitchVppTunnelNexthop, Ipv4DecapTermLeavesAnUnknownTunnelWithTheKeyOfItsPlaceholder)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+
+    // the first ID's placeholder; the term's removal frees the ID
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+    ASSERT_EQ(1u, vppMock().vxlanTunnels.size());
+
+    const std::string first = vppMock().vxlanTunnels.begin()->second.dst;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    ASSERT_TRUE(vppMock().vxlanTunnels.empty());
+
+    vpp_vxlan_tunnel_t unknown;
+    uint32_t unknownIf = ~0u;
+
+    memset(&unknown, 0, sizeof(unknown));
+    unknown.src_address.sa_family = AF_INET;
+    unknown.dst_address.sa_family = AF_INET;
+    ASSERT_EQ(1, inet_pton(AF_INET, "10.0.0.1", &unknown.src_address.addr.ip4.sin_addr));
+    ASSERT_EQ(1, inet_pton(AF_INET, first.c_str(), &unknown.dst_address.addr.ip4.sin_addr));
+    unknown.src_port = 4789;
+    unknown.dst_port = 4789;
+    unknown.vni = 2000;
+    ASSERT_EQ(0, __wrap_vpp_vxlan_tunnel_add_del(&unknown, true, &unknownIf));
+
+    vppMock().deletedVxlanTunnels.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+
+    EXPECT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
+    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+    ASSERT_EQ(2u, vppMock().vxlanTunnels.size());
+    EXPECT_EQ(first, vppMock().vxlanTunnels.at(unknownIf).dst);
+
+    const uint32_t term = vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000);
+
+    ASSERT_NE(unknownIf, term);
+    ASSERT_EQ(1u, vppMock().vxlanTunnels.count(term));
+    EXPECT_NE(first, vppMock().vxlanTunnels.at(term).dst);
+
+    // the next term for the VNI doesn't ask VPP for the first ID again
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    EXPECT_EQ(std::vector<uint32_t>{term}, vppMock().deletedVxlanTunnels);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+    EXPECT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
+    ASSERT_EQ(2u, vppMock().vxlanTunnels.size());
+
+    const uint32_t again = vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000);
+
+    ASSERT_NE(unknownIf, again);
+    ASSERT_EQ(1u, vppMock().vxlanTunnels.count(again));
+    EXPECT_NE(first, vppMock().vxlanTunnels.at(again).dst);
+}
+
+/*
+ * The placeholders of all three IDs a term tries collide: a next hop has a
+ * tunnel to the first, and VPP has tunnels with the keys of the other two.
+ * The term gives up, leaving every tunnel alone, and its map entry has none;
+ * the three IDs stay out of use, so the term the entry gets next has the
+ * fourth.
+ */
+TEST_F(SwitchVppTunnelNexthop, Ipv4DecapTermGivesUpAfterThreePlaceholdersCollide)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+
+    // the first ID's placeholder; the term's removal frees the ID
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+    ASSERT_EQ(1u, vppMock().vxlanTunnels.size());
+
+    const std::string first = vppMock().vxlanTunnels.begin()->second.dst;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    ASSERT_TRUE(vppMock().vxlanTunnels.empty());
+
+    auto placeholder = [&](uint32_t n) {
+        in_addr addr;
+        char dst[INET_ADDRSTRLEN];
+
+        EXPECT_EQ(1, inet_pton(AF_INET, first.c_str(), &addr));
+        addr.s_addr = htonl(ntohl(addr.s_addr) + n);
+        EXPECT_NE(nullptr, inet_ntop(AF_INET, &addr, dst, sizeof(dst)));
+        return std::string(dst);
+    };
+
+    // the next hop's decapsulation takes the first ID, so the term tries the
+    // next three
+    sai_object_id_t nh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+              createNexthop(2000, nh, REMOTE_ROUTER_MAC, SAI_NULL_OBJECT_ID, placeholder(1).c_str()));
+
+    std::set<uint32_t> kept{vxlanTunnelTo(placeholder(1))};
+
+    for (uint32_t n : {2u, 3u})
+    {
+        vpp_vxlan_tunnel_t unknown;
+        uint32_t unknownIf = ~0u;
+
+        memset(&unknown, 0, sizeof(unknown));
+        unknown.src_address.sa_family = AF_INET;
+        unknown.dst_address.sa_family = AF_INET;
+        ASSERT_EQ(1, inet_pton(AF_INET, "10.0.0.1", &unknown.src_address.addr.ip4.sin_addr));
+        ASSERT_EQ(1, inet_pton(AF_INET, placeholder(n).c_str(), &unknown.dst_address.addr.ip4.sin_addr));
+        unknown.src_port = 4789;
+        unknown.dst_port = 4789;
+        unknown.vni = 2000;
+        ASSERT_EQ(0, __wrap_vpp_vxlan_tunnel_add_del(&unknown, true, &unknownIf));
+        kept.insert(unknownIf);
+    }
+    ASSERT_EQ(3u, kept.size());
+    ASSERT_EQ(0u, kept.count(~0u));
+
+    vppMock().deletedVxlanTunnels.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+
+    EXPECT_EQ(2u, vppMock().refusedVxlanTunnelAdds);
+    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+    ASSERT_EQ(3u, vppMock().vxlanTunnels.size());
+    for (uint32_t tunnel : kept)
+    {
+        EXPECT_EQ(1u, vppMock().vxlanTunnels.count(tunnel));
+    }
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000, &entry));
+    EXPECT_EQ(2u, vppMock().refusedVxlanTunnelAdds);
+    ASSERT_EQ(4u, vppMock().vxlanTunnels.size());
+
+    const uint32_t term = vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000);
+
+    ASSERT_EQ(0u, kept.count(term));
+    ASSERT_EQ(1u, vppMock().vxlanTunnels.count(term));
+    EXPECT_EQ(placeholder(4), vppMock().vxlanTunnels.at(term).dst);
+}
+
+/*
+ * A next hop to a class E peer whose placeholder an IPv4 decap term of its
+ * VNI has: VPP refuses the next hop's tunnel as a duplicate, and the term's
+ * tunnel stays, even if that reply is lost. Once the term has gone, the next
+ * hop can be made.
+ */
+TEST_F(SwitchVppTunnelNexthop, NexthopToThePlaceholderOfAnIpv4DecapTermFails)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+    uint32_t term = ~0u;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapTerm(m_vrB, 2000, &entry, term));
+    ASSERT_NE(~0u, term);
+
+    const std::string placeholder = vppMock().vxlanTunnels.at(term).dst;
+
+    for (bool lost : {false, true})
+    {
+        SCOPED_TRACE(lost ? "the refusal is lost" : "VPP refuses");
+
+        vppMock().refusedVxlanTunnelAdds = 0;
+        vppMock().deletedVxlanTunnels.clear();
+        vppMock().vxlanTunnelRefusalRepliesLost = lost ? 1 : 0;
+
+        sai_object_id_t nh;
+
+        EXPECT_NE(SAI_STATUS_SUCCESS,
+                  createNexthop(2000, nh, REMOTE_ROUTER_MAC, SAI_NULL_OBJECT_ID, placeholder.c_str()));
+        EXPECT_EQ(1u, vppMock().refusedVxlanTunnelAdds);
+        EXPECT_EQ(0u, vppMock().vxlanTunnelRefusalRepliesLost);
+        EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+        ASSERT_EQ(1u, vppMock().vxlanTunnels.size());
+        EXPECT_EQ(term, vppMock().vxlanDecapLookup("10.0.0.1", "10.9.9.9", 2000));
+        EXPECT_EQ(term, vppMock().vxlanDecapLookup("10.0.0.1", placeholder, 2000));
+    }
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    ASSERT_TRUE(vppMock().vxlanTunnels.empty());
+
+    sai_object_id_t nh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS,
+              createNexthop(2000, nh, REMOTE_ROUTER_MAC, SAI_NULL_OBJECT_ID, placeholder.c_str()));
+
+    const uint32_t nhTunnel = vxlanTunnelTo(placeholder);
+
+    ASSERT_NE(~0u, nhTunnel);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
     EXPECT_TRUE(vppMock().vxlanTunnels.empty());
 }
 
@@ -5990,6 +6201,83 @@ TEST_F(SwitchVppTunnelNexthop, L3NexthopReturnsToTheTunnelItSharedWithAnL2Vni)
             ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(l2Entry)));
             EXPECT_EQ(std::vector<uint32_t>{tunnel}, vppMock().deletedVxlanTunnels);
             EXPECT_EQ(0u, vppMock().vxlanTunnels.count(tunnel));
+        }
+    }
+}
+
+/*
+ * VPP keys a VXLAN tunnel on its UDP port too. An L2VNI and a next hop that
+ * share a tunnel made before SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT changed keep
+ * the port it was made with, whichever made it, so whichever goes last
+ * deletes it.
+ */
+TEST_F(SwitchVppTunnelNexthop, SharedL2AndL3TunnelGoesAfterTheVxlanPortChanges)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_attribute_t port;
+
+    port.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT;
+
+    for (bool l2Made : {true, false})
+    {
+        for (bool l2Goes : {true, false})
+        {
+            SCOPED_TRACE(std::string(l2Made ? "the L2VNI makes it" : "the next hop makes it") +
+                         (l2Goes ? ", the L2VNI goes first" : ", the next hop goes first"));
+
+            port.value.u16 = 4789;
+            ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &port));
+
+            sai_object_id_t nh;
+            sai_object_id_t l2Entry;
+
+            if (l2Made)
+            {
+                ASSERT_EQ(SAI_STATUS_SUCCESS, mapL2Vni("10.0.0.2", 4000, 300, l2Entry));
+            }
+            else
+            {
+                ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(4000, nh, REMOTE_ROUTER_MAC));
+            }
+
+            const uint32_t tunnel = vxlanTunnelTo("10.0.0.2");
+
+            ASSERT_NE(~0u, tunnel);
+            ASSERT_EQ(1u, vppMock().vxlanTunnels.size());
+            EXPECT_EQ(4789, vppMock().vxlanTunnels.at(tunnel).port);
+
+            port.value.u16 = 4790;
+            ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->set(SAI_OBJECT_TYPE_SWITCH, sai_serialize_object_id(m_switchId), &port));
+
+            vppMock().calls.clear();
+            vppMock().deletedVxlanTunnels.clear();
+
+            if (l2Made)
+            {
+                ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(4000, nh, REMOTE_ROUTER_MAC));
+            }
+            else
+            {
+                ASSERT_EQ(SAI_STATUS_SUCCESS, mapL2Vni("10.0.0.2", 4000, 300, l2Entry));
+            }
+            EXPECT_TRUE(vppCallsTo("vpp_vxlan_tunnel_add_del").empty());
+
+            if (l2Goes)
+            {
+                ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(l2Entry)));
+                EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+                ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
+            }
+            else
+            {
+                ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh)));
+                EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+                ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(l2Entry)));
+            }
+            EXPECT_EQ(std::vector<uint32_t>{tunnel}, vppMock().deletedVxlanTunnels);
+            EXPECT_TRUE(vppMock().vxlanTunnels.empty());
+            EXPECT_TRUE(vppMock().vxlanTunnelKeys.empty());
         }
     }
 }

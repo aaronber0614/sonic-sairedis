@@ -319,6 +319,8 @@ struct VppMock
     std::vector<uint32_t> deletedVxlanTunnels;
     // adds refused because a tunnel with the key exists
     unsigned int refusedVxlanTunnelAdds = 0;
+    // the next refused adds whose TUNNEL_EXIST reply is lost: the add times out
+    unsigned int vxlanTunnelRefusalRepliesLost = 0;
     // L2 output classify tables (IPv4, IPv6, other) bound to each sw_if_index
     std::map<uint32_t, std::array<uint32_t, 3>> l2OutputTables;
 
