@@ -732,55 +732,137 @@ TunnelManager::install_nexthop_vxlan_decap_for_vni(
                 }
             }
 
-            auto shared_it = m_shared_encap_tunnels.find(entry.key);
-            if (shared_it != m_shared_encap_tunnels.end() &&
-                !shared_it->second.decap_owners.empty()) {
-                entry.tunnel_data = shared_it->second.tunnel_data;
-                entry.has_decap = true;
-                shared_it->second.decap_owners.insert(nh_pair.first);
+            attach_nexthop_vxlan_decap(nh_pair.first, entry, ip_vrf, tunnel_is_p2mp);
+        }
+    }
+}
+
+void
+TunnelManager::attach_nexthop_vxlan_decap(
+    _In_ sai_object_id_t nexthop_oid,
+    _Inout_ VxlanEncapEntry& entry,
+    _In_ const std::shared_ptr<IpVrfInfo>& ip_vrf,
+    _In_ bool tunnel_is_p2mp)
+{
+    SWSS_LOG_ENTER();
+
+    const uint32_t vni = entry.req.vni;
+    const std::string nh_id = sai_serialize_object_id(nexthop_oid);
+
+    auto shared_it = m_shared_encap_tunnels.find(entry.key);
+    if (shared_it != m_shared_encap_tunnels.end() &&
+        !shared_it->second.decap_owners.empty()) {
+        entry.tunnel_data = shared_it->second.tunnel_data;
+        entry.has_decap = true;
+        shared_it->second.decap_owners.insert(nexthop_oid);
+        return;
+    }
+
+    // A tunnel in a VLAN's bridge domain cannot decap into a VRF too
+    if (m_l2_tunnel_map.count(entry.key) != 0) {
+        SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is an L2 tunnel; "
+                       "not adding decap into the VRF for next hop %s",
+                       entry.tunnel_data.sw_if_index, vni, nh_id.c_str());
+        return;
+    }
+
+    // VPP reads decap_any only when creating the VXLAN tunnel, so a
+    // P2MP tunnel created before its VNI was mapped must be recreated
+    // with decap_any enabled while any routes referencing it are rebound.
+    bool flipped_decap_any = false;
+    if (tunnel_is_p2mp && !entry.req.decap_any) {
+        if (recreate_vpp_vxlan_encap_with_decap_any(entry, true) != SAI_STATUS_SUCCESS) {
+            SWSS_LOG_ERROR("Failed to enable decap_any for VNI %u on next hop %s",
+                           vni, nh_id.c_str());
+            return;
+        }
+        flipped_decap_any = true;
+    }
+
+    entry.tunnel_data.ip_vrf = ip_vrf;
+    if (create_vpp_vxlan_decap(entry.tunnel_data) == SAI_STATUS_SUCCESS) {
+        entry.has_decap = true;
+        if (shared_it != m_shared_encap_tunnels.end()) {
+            shared_it->second.tunnel_data = entry.tunnel_data;
+            shared_it->second.decap_owners.insert(nexthop_oid);
+        }
+        refresh_l3_vni_router_mac(ip_vrf->m_obj_id);
+    } else {
+        entry.tunnel_data.ip_vrf.reset();
+        if (flipped_decap_any &&
+            recreate_vpp_vxlan_encap_with_decap_any(entry, false) != SAI_STATUS_SUCCESS) {
+            SWSS_LOG_ERROR("Failed to revert decap_any for VNI %u on next hop %s",
+                           vni, nh_id.c_str());
+        }
+        SWSS_LOG_ERROR("Failed to attach late decap for VNI %u on next hop %s",
+                       vni, nh_id.c_str());
+    }
+}
+
+void
+TunnelManager::install_nexthop_vxlan_decap_for_key(
+    _In_ const L2TunnelKey& key)
+{
+    SWSS_LOG_ENTER();
+
+    for (auto& nh_pair : m_tunnel_encap_nexthop_map) {
+        for (auto& entry : nh_pair.second) {
+            if (!entry.any_vrf || entry.has_decap || !(entry.key == key)) {
                 continue;
             }
-
-            // A tunnel in a VLAN's bridge domain cannot decap into a VRF too
-            if (m_l2_tunnel_map.count(entry.key) != 0) {
-                SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is an L2 tunnel; "
-                               "not adding decap into the VRF for next hop %s",
-                               entry.tunnel_data.sw_if_index, vni,
-                               nh_obj->get_id().c_str());
+            auto nh_obj = m_switch_db->get_sai_object(
+                SAI_OBJECT_TYPE_NEXT_HOP, sai_serialize_object_id(nh_pair.first));
+            if (!nh_obj) {
+                break;
+            }
+            auto tunnel_obj = nh_obj->get_linked_object(
+                SAI_OBJECT_TYPE_TUNNEL, SAI_NEXT_HOP_ATTR_TUNNEL_ID);
+            if (!tunnel_obj) {
+                break;
+            }
+            // the VRF the next hop would have decapsulated into on creation
+            auto ip_vrf = find_l3_vxlan_vrf_for_vni(tunnel_obj.get(), key.vni);
+            if (!ip_vrf) {
                 continue;
             }
-
-            // VPP reads decap_any only when creating the VXLAN tunnel, so a
-            // P2MP tunnel created before its VNI was mapped must be recreated
-            // with decap_any enabled while any routes referencing it are rebound.
-            bool flipped_decap_any = false;
-            if (tunnel_is_p2mp && !entry.req.decap_any) {
-                if (recreate_vpp_vxlan_encap_with_decap_any(entry, true) != SAI_STATUS_SUCCESS) {
-                    SWSS_LOG_ERROR("Failed to enable decap_any for VNI %u on next hop %s",
-                                   vni, nh_obj->get_id().c_str());
-                    continue;
-                }
-                flipped_decap_any = true;
+            bool tunnel_is_p2mp = true;
+            sai_attribute_t peer_attr;
+            peer_attr.id = SAI_TUNNEL_ATTR_PEER_MODE;
+            if (tunnel_obj->get_attr(peer_attr) == SAI_STATUS_SUCCESS) {
+                tunnel_is_p2mp = (peer_attr.value.s32 == SAI_TUNNEL_PEER_MODE_P2MP);
             }
+            attach_nexthop_vxlan_decap(nh_pair.first, entry, ip_vrf, tunnel_is_p2mp);
+        }
+    }
+}
 
-            entry.tunnel_data.ip_vrf = ip_vrf;
-            if (create_vpp_vxlan_decap(entry.tunnel_data) == SAI_STATUS_SUCCESS) {
-                entry.has_decap = true;
-                if (shared_it != m_shared_encap_tunnels.end()) {
-                    shared_it->second.tunnel_data = entry.tunnel_data;
-                    shared_it->second.decap_owners.insert(nh_pair.first);
-                }
-                refresh_l3_vni_router_mac(ip_vrf->m_obj_id);
-            } else {
-                entry.tunnel_data.ip_vrf.reset();
-                if (flipped_decap_any &&
-                    recreate_vpp_vxlan_encap_with_decap_any(entry, false) != SAI_STATUS_SUCCESS) {
-                    SWSS_LOG_ERROR("Failed to revert decap_any for VNI %u on next hop %s",
-                                   vni, nh_obj->get_id().c_str());
-                }
-                SWSS_LOG_ERROR("Failed to attach late decap for VNI %u on next hop %s",
-                               vni, nh_obj->get_id().c_str());
+void
+TunnelManager::clear_shared_vxlan_decap_any(
+    _In_ const L2TunnelKey& key)
+{
+    SWSS_LOG_ENTER();
+
+    auto shared_it = m_shared_encap_tunnels.find(key);
+    if (shared_it == m_shared_encap_tunnels.end() ||
+        !shared_it->second.req.decap_any ||
+        !shared_it->second.decap_owners.empty() ||
+        shared_it->second.encap_owners.empty()) {
+        return;
+    }
+
+    // recreate through the next hop whose inner destination MAC is in use
+    const sai_object_id_t active = shared_it->second.encap_owners.back().first;
+    auto nh_it = m_tunnel_encap_nexthop_map.find(active);
+    if (nh_it == m_tunnel_encap_nexthop_map.end()) {
+        return;
+    }
+    for (auto& entry : nh_it->second) {
+        if (entry.key == key) {
+            if (recreate_vpp_vxlan_encap_with_decap_any(entry, false) != SAI_STATUS_SUCCESS) {
+                SWSS_LOG_ERROR("Failed to clear decap_any of VXLAN tunnel VNI %u with no decap",
+                               key.vni);
             }
+            return;
         }
     }
 }
@@ -865,6 +947,7 @@ TunnelManager::remove_nexthop_vxlan_decap_for_map_entry(
                 if (shared_it != m_shared_encap_tunnels.end()) {
                     shared_it->second.tunnel_data.bd_id = 0;
                     shared_it->second.tunnel_data.ip_vrf.reset();
+                    shared_it->second.tunnel_data.decap_host_if.clear();
                 }
             }
             entry.has_decap = false;
@@ -927,7 +1010,45 @@ TunnelManager::acquire_shared_vxlan_encap(
         tunnel_data.ip_vrf = vrf;
         tunnel_data.vni = req.vni;
 
-        if (create_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data()) != SAI_STATUS_SUCCESS) {
+        /*
+         * The L2VNI of the VNI kept the VPP tunnel when the last next hop
+         * through it went: send through it again, as when the next hop came
+         * first. It is in the VLAN's bridge domain and created without
+         * decap_any, so it cannot decapsulate into a VRF.
+         */
+        auto l2_it = m_l2_tunnel_map.find(key);
+        if (l2_it != m_l2_tunnel_map.end()) {
+            const TunnelVPPData& l2_data = l2_it->second.data;
+            if (l2_data.tunnel_term_oid != SAI_NULL_OBJECT_ID || vrf || req.decap_any) {
+                SWSS_LOG_ERROR("VXLAN tunnel sw_if %u for VNI %u is an L2 tunnel%s; "
+                               "a next hop cannot %s through it",
+                               l2_data.sw_if_index, req.vni,
+                               l2_data.tunnel_term_oid != SAI_NULL_OBJECT_ID
+                                   ? " of a static termination" : "",
+                               l2_data.tunnel_term_oid != SAI_NULL_OBJECT_ID
+                                   ? "send" : "decapsulate into a VRF");
+                return req.decap_any ? SAI_STATUS_NOT_SUPPORTED : SAI_STATUS_FAILURE;
+            }
+            std::array<uint8_t, 6> local_mac{};
+            if (get_vxlan_inner_src_mac(SAI_NULL_OBJECT_ID, local_mac) != SAI_STATUS_SUCCESS ||
+                set_vpp_vxlan_encap_neighbor(req, l2_data.sw_if_index, dst_mac,
+                                             true) != SAI_STATUS_SUCCESS) {
+                return SAI_STATUS_FAILURE;
+            }
+            // VPP uses the tunnel interface MAC as the inner Ethernet source
+            if (sw_interface_set_mac_by_index(l2_data.sw_if_index, local_mac.data()) != 0) {
+                SWSS_LOG_ERROR("Failed to set router MAC on VXLAN tunnel sw_if %u",
+                               l2_data.sw_if_index);
+                set_vpp_vxlan_encap_neighbor(req, l2_data.sw_if_index, dst_mac, false);
+                return SAI_STATUS_FAILURE;
+            }
+            tunnel_data.sw_if_index = l2_data.sw_if_index;
+            tunnel_data.encap_router_mac = local_mac;
+            tunnel_data.has_encap_router_mac = true;
+            SWSS_LOG_NOTICE("Next hop %s sends through L2 VXLAN tunnel sw_if %u VNI %u",
+                            sai_serialize_object_id(nexthop_oid).c_str(),
+                            l2_data.sw_if_index, req.vni);
+        } else if (create_vpp_vxlan_encap(req, tunnel_data, false, dst_mac.data()) != SAI_STATUS_SUCCESS) {
             return SAI_STATUS_FAILURE;
         }
         if (vrf) {
@@ -955,9 +1076,35 @@ TunnelManager::acquire_shared_vxlan_encap(
     }
 
     SharedVxlanEncapTunnel& shared = shared_it->second;
+    bool enabled_decap_any = false;
     if (req.decap_any && !shared.req.decap_any) {
-        SWSS_LOG_ERROR("Existing VXLAN encap tunnel VNI %u lacks source-independent decap", req.vni);
-        return SAI_STATUS_NOT_SUPPORTED;
+        /*
+         * VPP reads decap_any only when it creates a tunnel: recreate the
+         * tunnel with it, through the next hop whose inner destination MAC
+         * is in use, as for a VRF map that comes after the next hop.
+         */
+        VxlanEncapEntry* active = nullptr;
+        if (m_l2_tunnel_map.count(key) == 0 && shared.decap_owners.empty() &&
+            !shared.encap_owners.empty()) {
+            auto nh_it = m_tunnel_encap_nexthop_map.find(shared.encap_owners.back().first);
+            if (nh_it != m_tunnel_encap_nexthop_map.end()) {
+                for (auto& entry : nh_it->second) {
+                    if (entry.key == key) {
+                        active = &entry;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!active) {
+            SWSS_LOG_ERROR("Existing VXLAN encap tunnel VNI %u lacks source-independent decap",
+                           req.vni);
+            return SAI_STATUS_NOT_SUPPORTED;
+        }
+        if (recreate_vpp_vxlan_encap_with_decap_any(*active, true) != SAI_STATUS_SUCCESS) {
+            return SAI_STATUS_FAILURE;
+        }
+        enabled_decap_any = true;
     }
     if (vrf && !shared.decap_owners.empty() &&
         shared.tunnel_data.ip_vrf && shared.tunnel_data.ip_vrf->m_obj_id != vrf->m_obj_id) {
@@ -976,6 +1123,9 @@ TunnelManager::acquire_shared_vxlan_encap(
         }
         decap_data.ip_vrf = vrf;
         if (create_vpp_vxlan_decap(decap_data) != SAI_STATUS_SUCCESS) {
+            if (enabled_decap_any) {
+                clear_shared_vxlan_decap_any(key);
+            }
             return SAI_STATUS_FAILURE;
         }
         created_decap = true;
@@ -986,6 +1136,9 @@ TunnelManager::acquire_shared_vxlan_encap(
                                          dst_mac, true) != SAI_STATUS_SUCCESS) {
             if (created_decap) {
                 remove_vpp_vxlan_decap(decap_data);
+            }
+            if (enabled_decap_any) {
+                clear_shared_vxlan_decap_any(key);
             }
             return SAI_STATUS_FAILURE;
         }
@@ -1101,6 +1254,10 @@ TunnelManager::release_shared_vxlan_encap(
     }
     if (owner_it != shared.encap_owners.end()) {
         shared.encap_owners.erase(owner_it);
+    }
+    if (last_decap) {
+        // the release is done; a tunnel left with decap_any only bars an L2VNI
+        clear_shared_vxlan_decap_any(entry.key);
     }
     return SAI_STATUS_SUCCESS;
 }
@@ -1387,6 +1544,10 @@ TunnelManager::release_protection_vxlan_tunnel(
     }
     shared.decap_owners.erase(nexthop_oid);
     shared.protection_owners.erase(prot_it);
+    if (last_decap) {
+        // as in release_shared_vxlan_encap
+        clear_shared_vxlan_decap_any(key);
+    }
     return SAI_STATUS_SUCCESS;
 }
 sai_status_t
@@ -1556,6 +1717,8 @@ TunnelManager::create_vpp_vxlan_decap(
         return SAI_STATUS_FAILURE;
     }
     tunnel_data.bd_id = bd_id;
+    // a host path of an earlier decap of this data went with its BVI
+    tunnel_data.decap_host_if.clear();
     snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", tunnel_data.bd_id);
     //create bvi interface using instance same as bd_id
     vpp_status = create_bvi_interface(bvi_mac, bd_id);
@@ -1942,22 +2105,32 @@ TunnelManager::install_pending_decap_host_paths(
         return;
     }
 
-    std::vector<TunnelVPPData*> pending;
+    auto lacks_host_path = [vr_oid](const TunnelVPPData& td) {
+        return td.decap_host_if.empty() && td.ip_vrf && td.ip_vrf->m_vrf_id != 0 &&
+               td.ip_vrf->m_obj_id == vr_oid;
+    };
+
+    // The decap of a shared tunnel, which a protection next hop may hold
+    // alone, is the shared entry's; the next hops' entries are copies of it
+    std::vector<std::pair<TunnelVPPData*, const L2TunnelKey*>> pending;
+    for (auto& shared_pair : m_shared_encap_tunnels) {
+        if (!shared_pair.second.decap_owners.empty() &&
+            lacks_host_path(shared_pair.second.tunnel_data)) {
+            pending.emplace_back(&shared_pair.second.tunnel_data, &shared_pair.first);
+        }
+    }
     for (auto& nh_pair : m_tunnel_encap_nexthop_map) {
         for (auto& entry : nh_pair.second) {
-            if (entry.has_decap && entry.tunnel_data.decap_host_if.empty() &&
-                entry.tunnel_data.ip_vrf && entry.tunnel_data.ip_vrf->m_vrf_id != 0 &&
-                entry.tunnel_data.ip_vrf->m_obj_id == vr_oid) {
-                pending.push_back(&entry.tunnel_data);
+            if (entry.has_decap && m_shared_encap_tunnels.count(entry.key) == 0 &&
+                lacks_host_path(entry.tunnel_data)) {
+                pending.emplace_back(&entry.tunnel_data, nullptr);
             }
         }
     }
     for (auto& term_pair : m_vxlan_decap_term_map) {
         for (auto& td : term_pair.second) {
-            if (td.decap_host_if.empty() &&
-                td.ip_vrf && td.ip_vrf->m_vrf_id != 0 &&
-                td.ip_vrf->m_obj_id == vr_oid) {
-                pending.push_back(&td);
+            if (lacks_host_path(td)) {
+                pending.emplace_back(&td, nullptr);
             }
         }
     }
@@ -1966,7 +2139,8 @@ TunnelManager::install_pending_decap_host_paths(
         return;
     }
 
-    for (auto* td : pending) {
+    for (auto& pending_pair : pending) {
+        TunnelVPPData* td = pending_pair.first;
         char hw_bvi_ifname[32];
         snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", td->bd_id);
 
@@ -1981,6 +2155,15 @@ TunnelManager::install_pending_decap_host_paths(
         if (create_decap_host_path(*td, hw_bvi_ifname) != SAI_STATUS_SUCCESS) {
             SWSS_LOG_WARN("%s has no host path: the switch's own addresses in the VRF of VNI %u are unreachable over the tunnel",
                 hw_bvi_ifname, td->vni);
+        } else if (pending_pair.second) {
+            // whichever copy removes the decap removes the host path too
+            for (auto& nh_pair : m_tunnel_encap_nexthop_map) {
+                for (auto& entry : nh_pair.second) {
+                    if (entry.has_decap && entry.key == *pending_pair.second) {
+                        entry.tunnel_data.decap_host_if = td->decap_host_if;
+                    }
+                }
+            }
         }
         if (set_sw_interface_l2_bridge(hw_bvi_ifname, td->bd_id, true, VPP_API_PORT_TYPE_BVI) != 0) {
             SWSS_LOG_ERROR("Failed to re-attach %s to bridge domain %u after pairing host tap",
@@ -2466,7 +2649,13 @@ TunnelManager::remove_l2_vxlan_tunnel(
         SWSS_LOG_NOTICE("Removed L2 VXLAN tunnel VNI=%u from VLAN=%u; "
                         "an L3 next hop keeps sw_if=%u", vni,
                         tunnel_data.vlan_id, tunnel_data.sw_if_index);
+        const L2TunnelKey key = it->first;
         m_l2_tunnel_map.erase(it);
+        // Out of the VLAN, the tunnel can decapsulate into the VRF that the
+        // next hops' VNI maps to, which it could not while it was bridged.
+        // Without that, what the peer sends on it would match no bridge
+        // domain, before the source-independent decap of the VNI.
+        install_nexthop_vxlan_decap_for_key(key);
         return SAI_STATUS_SUCCESS;
     }
 

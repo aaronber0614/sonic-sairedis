@@ -190,6 +190,10 @@ namespace saivs
             bool operator<(const L2TunnelKey& other) const {
                 return std::tie(vni, dst, src) < std::tie(other.vni, other.dst, other.src);
             }
+
+            bool operator==(const L2TunnelKey& other) const {
+                return vni == other.vni && dst == other.dst && src == other.src;
+            }
         };
 
         /**
@@ -534,6 +538,32 @@ namespace saivs
                         _In_ sai_object_id_t tunnel_map_oid,
                         _In_ uint32_t vni,
                         _In_ sai_object_id_t vr_oid);
+
+        /*
+         * Decapsulate into ip_vrf from the tunnel of one next hop's entry
+         * that names its VNI, enabling decap_any first on a P2MP one.
+         */
+        void attach_nexthop_vxlan_decap(
+                        _In_ sai_object_id_t nexthop_oid,
+                        _Inout_ VxlanEncapEntry& entry,
+                        _In_ const std::shared_ptr<IpVrfInfo>& ip_vrf,
+                        _In_ bool tunnel_is_p2mp);
+
+        /*
+         * Give the next hops that name the VNI of the tunnel at key the decap
+         * their VRF map asks for, held back while an L2 tunnel had the
+         * tunnel in a VLAN's bridge domain.
+         */
+        void install_nexthop_vxlan_decap_for_key(
+                        _In_ const L2TunnelKey& key);
+
+        /*
+         * Once nothing decapsulates from the shared tunnel at key, recreate
+         * it without decap_any: VPP reads decap_any only when it creates a
+         * tunnel, and an L2VNI can share one only without it.
+         */
+        void clear_shared_vxlan_decap_any(
+                        _In_ const L2TunnelKey& key);
 
         void remove_nexthop_vxlan_decap_for_map_entry(
                         _In_ const std::string& serializedObjectId);

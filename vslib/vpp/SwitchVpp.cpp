@@ -2584,7 +2584,11 @@ sai_status_t SwitchVpp::remove_dispatch(
         // the TUNNEL is deleted while its TUNNEL_MAP_ENTRYs are still present.
         m_tunnel_mgr.handle_l3_vxlan_tunnel_removal(object_id);
         CHECK_STATUS(m_tunnel_mgr.handle_l2_vxlan_tunnel_removal(object_id));
-        return remove_internal(object_type, serializedObjectId);
+        CHECK_STATUS(remove_internal(object_type, serializedObjectId));
+        // as for a VNI_TO_VLAN map entry: an L3 next hop's tunnel it bridged
+        // may decapsulate into a VRF now
+        resyncBridgePortProtections();
+        return SAI_STATUS_SUCCESS;
     }
 
     if (object_type == SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY)
