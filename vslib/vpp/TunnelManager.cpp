@@ -795,16 +795,21 @@ TunnelManager::attach_nexthop_vxlan_decap(
         flipped_decap_any = true;
     }
 
-    entry.tunnel_data.ip_vrf = ip_vrf;
-    if (create_vpp_vxlan_decap(entry.tunnel_data) == SAI_STATUS_SUCCESS) {
+    // From the shared tunnel's data, not the next hop's copy: a router MAC
+    // refresh updates only the former, and the tunnel may be live with the
+    // MAC of a VRF it decapsulated into before
+    TunnelVPPData decap_data = shared_it != m_shared_encap_tunnels.end()
+        ? shared_it->second.tunnel_data : entry.tunnel_data;
+    decap_data.ip_vrf = ip_vrf;
+    if (create_vpp_vxlan_decap(decap_data) == SAI_STATUS_SUCCESS) {
+        entry.tunnel_data = decap_data;
         entry.has_decap = true;
         if (shared_it != m_shared_encap_tunnels.end()) {
-            shared_it->second.tunnel_data = entry.tunnel_data;
+            shared_it->second.tunnel_data = decap_data;
             shared_it->second.decap_owners.insert(nexthop_oid);
         }
         refresh_l3_vni_router_mac(ip_vrf->m_obj_id);
     } else {
-        entry.tunnel_data.ip_vrf.reset();
         if (flipped_decap_any &&
             recreate_vpp_vxlan_encap_with_decap_any(entry, false) != SAI_STATUS_SUCCESS) {
             SWSS_LOG_ERROR("Failed to revert decap_any for VNI %u on next hop %s",

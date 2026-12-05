@@ -7617,6 +7617,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, HeldBackDecapIsAddedWhenTheProtectionPa
     EXPECT_TRUE(vppCallsTo("create_bvi_interface").empty());
 
     vppMock().calls.clear();
+    vppMock().deletedVxlanTunnels.clear();
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
     expectDecapInto(m_vrB);
@@ -7625,6 +7626,15 @@ TEST_F(SwitchVppBridgePortProtectionVpp, HeldBackDecapIsAddedWhenTheProtectionPa
 
     ASSERT_NE(~0u, tunnel);
     EXPECT_TRUE(vppMock().vxlanTunnels.at(tunnel).decapAny);
+
+    // the tunnel stays, and swaps VRF A's router MAC for VRF B's, the switch MAC
+    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+
+    auto tunMacs = vppCallsTo("sw_interface_set_mac_by_index");
+
+    ASSERT_EQ(1u, tunMacs.size());
+    EXPECT_EQ(tunnel, tunMacs[0].id);
+    EXPECT_EQ("22:fd:e1:99:49:9e", tunMacs[0].name);
 }
 
 /*
