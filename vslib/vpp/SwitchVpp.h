@@ -2467,7 +2467,9 @@ namespace saivs
                 sai_object_id_t vr = SAI_NULL_OBJECT_ID;
 
                 // false once a VPP call failed: VPP may have applied it without
-                // replying, so the next sync pushes even an unchanged entry
+                // replying, so the next sync pushes even an unchanged entry.
+                // Only a sync puts it back: VPP may also hold an entry on
+                // another interface, which a push to sw_if_index leaves.
                 bool synced = true;
             };
 
@@ -2481,13 +2483,14 @@ namespace saivs
              * member as it joins, ahead of the sync after it, so when the VLAN
              * is in another VRF than the members VPP may hold carry (an SVI's,
              * else the default one), push the entry without them. If VPP
-             * refuses, the members stay listed and the entry out of step.
-             * Whether a push was tried, so a caller whose change then fails
-             * syncs again.
+             * refuses, the members stay listed and the entry out of step, and
+             * this fails: the member must not join. tried tells whether a push
+             * was tried, so a caller that doesn't go on syncs again.
              */
-            bool stripBridgePortProtectionForVlan(
+            sai_status_t stripBridgePortProtectionForVlan(
                     _In_ sai_object_id_t bridgePortId,
-                    _In_ sai_object_id_t vlanId);
+                    _In_ sai_object_id_t vlanId,
+                    _Out_ bool& tried);
 
             std::map<sai_object_id_t, BridgePortProtection> m_bp_protection;
 

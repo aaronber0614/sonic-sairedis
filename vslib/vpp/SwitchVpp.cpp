@@ -1908,10 +1908,18 @@ sai_status_t SwitchVpp::create_dispatch(
         auto bp = sai_metadata_get_attr_by_id(SAI_VLAN_MEMBER_ATTR_BRIDGE_PORT_ID, attr_count, attr_list);
         auto vlan = sai_metadata_get_attr_by_id(SAI_VLAN_MEMBER_ATTR_VLAN_ID, attr_count, attr_list);
 
-        bool stripped = bp != nullptr && vlan != nullptr && m_bp_protection.count(bp->value.oid) &&
-            stripBridgePortProtectionForVlan(bp->value.oid, vlan->value.oid);
+        bool stripped = false;
+        sai_status_t created = SAI_STATUS_SUCCESS;
 
-        sai_status_t created = createVlanMember(object_id, switch_id, attr_count, attr_list);
+        if (bp != nullptr && vlan != nullptr && m_bp_protection.count(bp->value.oid))
+        {
+            created = stripBridgePortProtectionForVlan(bp->value.oid, vlan->value.oid, stripped);
+        }
+
+        if (created == SAI_STATUS_SUCCESS)
+        {
+            created = createVlanMember(object_id, switch_id, attr_count, attr_list);
+        }
 
         if (created != SAI_STATUS_SUCCESS)
         {

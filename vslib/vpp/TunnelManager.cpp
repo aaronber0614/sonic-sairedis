@@ -2491,6 +2491,11 @@ TunnelManager::install_pending_decap_host_paths(
         if (set_sw_interface_l2_bridge(hw_bvi_ifname, td->bd_id, false, VPP_API_PORT_TYPE_BVI) != 0) {
             SWSS_LOG_WARN("Failed to detach %s from bridge domain %u before pairing host tap",
                 hw_bvi_ifname, td->bd_id);
+            // VPP may have detached it all the same; re-adding a member is harmless
+            if (set_sw_interface_l2_bridge(hw_bvi_ifname, td->bd_id, true, VPP_API_PORT_TYPE_BVI) != 0) {
+                SWSS_LOG_ERROR("Failed to re-attach %s to bridge domain %u after a failed detach",
+                    hw_bvi_ifname, td->bd_id);
+            }
             continue;
         }
         if (create_decap_host_path(*td, hw_bvi_ifname) != SAI_STATUS_SUCCESS) {
@@ -2849,11 +2854,17 @@ TunnelManager::create_l2_vxlan_tunnel_for_vni(
         SWSS_LOG_NOTICE("L2 VXLAN tunnel src=%s dst=%s VNI=%u shares L3 tunnel sw_if %u",
                         src_str, dst_str, vni, tunnel_data.sw_if_index);
     } else {
-        sai_status_t create_status =
-            create_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true);
+        bool vpp_may_hold = false;
+        sai_status_t create_status = create_vpp_vxlan_encap(
+            req, tunnel_data, /*skip_neighbor=*/true, nullptr, &vpp_may_hold);
         if (create_status != SAI_STATUS_SUCCESS) {
             SWSS_LOG_ERROR("Failed to create VPP VXLAN tunnel src=%s dst=%s VNI=%u",
                            src_str, dst_str, vni);
+            // A lost reply may leave the tunnel in VPP, where its key would
+            // refuse the next try and any next hop to this VTEP for the VNI
+            if (vpp_may_hold) {
+                remove_vxlan_tunnel_after_failed_add(src_ip, dst_ip, req);
+            }
             return create_status == SAI_STATUS_INVALID_PARAMETER
                 ? create_status : SAI_STATUS_FAILURE;
         }

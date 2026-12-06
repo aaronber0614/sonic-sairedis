@@ -184,18 +184,21 @@ int SwitchVpp::pushBridgePortProtection(
     return rc;
 }
 
-bool SwitchVpp::stripBridgePortProtectionForVlan(
+sai_status_t SwitchVpp::stripBridgePortProtectionForVlan(
         _In_ sai_object_id_t bridgePortId,
-        _In_ sai_object_id_t vlanId)
+        _In_ sai_object_id_t vlanId,
+        _Out_ bool& tried)
 {
     SWSS_LOG_ENTER();
+
+    tried = false;
 
     auto cur = m_bp_protection.find(bridgePortId);
 
     // VPP holds no member of it
     if (cur == m_bp_protection.end() || (cur->second.members.empty() && cur->second.synced))
     {
-        return false;
+        return SAI_STATUS_SUCCESS;
     }
 
     // the VLAN's VRF: its SVI's, else the default virtual router
@@ -233,7 +236,7 @@ bool SwitchVpp::stripBridgePortProtectionForVlan(
 
     if (!several && vr != SAI_NULL_OBJECT_ID && vr == cur->second.vr)
     {
-        return false;
+        return SAI_STATUS_SUCCESS;
     }
 
     auto sid = sai_serialize_object_id(bridgePortId);
@@ -244,22 +247,27 @@ bool SwitchVpp::stripBridgePortProtectionForVlan(
 
     stripped.swap(cur->second.members);
 
+    tried = true;
+
     if (pushBridgePortProtection(sid, cur->second) != 0)
     {
-        // VPP may still hold them
+        // VPP may still hold them, and would carry the VLAN's frames into
+        // their VRF
         cur->second.members.swap(stripped);
         cur->second.synced = false;
 
-        return true;
+        SWSS_LOG_ERROR("bridge port %s: protection may still carry members of another VRF, refusing a member of VLAN %s",
+                sid.c_str(), sai_serialize_object_id(vlanId).c_str());
+
+        return SAI_STATUS_FAILURE;
     }
 
     SWSS_LOG_NOTICE("bridge port %s: protection on sw_if_index %u without members ahead of a VLAN of another VRF",
             sid.c_str(), cur->second.sw_if_index);
 
-    cur->second.synced = true;
-
     // as for a strip after a failed sync: an entry out of step may have left
-    // VPP using these tunnels elsewhere
+    // VPP using these tunnels in an entry on another interface, which this
+    // push leaves, so it stays out of step until a sync puts it in step
     if (wasSynced)
     {
         releaseBridgePortProtectionTunnels(cur->second.held);
@@ -267,7 +275,7 @@ bool SwitchVpp::stripBridgePortProtectionForVlan(
         cur->second.held.clear();
     }
 
-    return true;
+    return SAI_STATUS_SUCCESS;
 }
 
 sai_status_t SwitchVpp::syncBridgePortProtection(
@@ -352,7 +360,9 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
     // frames into the wrong VRF, so it goes without them, as the entry
     // refused would have, keeping them if VPP refuses that too; an entry out
     // of step may leave VPP with members it doesn't list, so it goes too. Once
-    // VPP takes it, the tunnels of an entry that was in step go as well.
+    // VPP takes it, the tunnels of an entry that was in step go as well. A
+    // push of the entry kept doesn't put an entry out of step back in step:
+    // VPP may still hold an entry on another interface that uses its tunnels.
     auto fail = [&](sai_status_t status) {
         SWSS_LOG_ENTER();
 
@@ -373,18 +383,25 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
                 stripped.swap(cur->second.members);
             }
 
+            bool repushed = false;
+
             if (force || strip)
             {
-                cur->second.synced = push(cur->second) == 0;
+                repushed = push(cur->second) == 0;
+
+                if (!repushed)
+                {
+                    cur->second.synced = false;
+                }
             }
 
-            if (strip && !cur->second.synced)
+            if (strip && !repushed)
             {
                 // VPP may still hold them
                 cur->second.members.swap(stripped);
             }
 
-            if (strip && wasSynced && cur->second.synced)
+            if (strip && wasSynced && repushed)
             {
                 // VPP no longer uses the tunnels of the members stripped
                 releaseBridgePortProtectionTunnels(cur->second.held);
@@ -405,7 +422,7 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
                             sid.c_str(), next.sw_if_index, rc);
                 }
             }
-            else if ((force || strip) && cur->second.synced)
+            else if (repushed)
             {
                 // the push of the entry kept replaced it
                 vppMayHoldNext = false;
