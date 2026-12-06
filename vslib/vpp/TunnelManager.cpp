@@ -2180,6 +2180,7 @@ TunnelManager::remove_vpp_vxlan_decap(
 
     snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", tunnel_data.bd_id);
 
+    m_unbridged_bvis.erase(tunnel_data.bd_id);
     remove_decap_host_path(tunnel_data, hw_bvi_ifname);
 
     bool gone = delete_bvi_interface(hw_bvi_ifname) == 0;
@@ -2523,6 +2524,9 @@ TunnelManager::install_pending_decap_host_paths(
             if (set_sw_interface_l2_bridge(hw_bvi_ifname, td->bd_id, true, VPP_API_PORT_TYPE_BVI) != 0) {
                 SWSS_LOG_ERROR("Failed to re-attach %s to bridge domain %u after a failed detach",
                     hw_bvi_ifname, td->bd_id);
+                m_unbridged_bvis.insert(td->bd_id);
+            } else {
+                m_unbridged_bvis.erase(td->bd_id);
             }
             continue;
         }
@@ -2542,7 +2546,32 @@ TunnelManager::install_pending_decap_host_paths(
         if (set_sw_interface_l2_bridge(hw_bvi_ifname, td->bd_id, true, VPP_API_PORT_TYPE_BVI) != 0) {
             SWSS_LOG_ERROR("Failed to re-attach %s to bridge domain %u after pairing host tap",
                 hw_bvi_ifname, td->bd_id);
+            // the pairing keeps the next router interface from trying again
+            m_unbridged_bvis.insert(td->bd_id);
+        } else {
+            m_unbridged_bvis.erase(td->bd_id);
         }
+    }
+}
+
+void
+TunnelManager::retry_unbridged_bvis()
+{
+    SWSS_LOG_ENTER();
+
+    for (auto it = m_unbridged_bvis.begin(); it != m_unbridged_bvis.end();) {
+        char hw_bvi_ifname[32];
+        snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", *it);
+
+        // re-adding a member VPP has is harmless
+        if (set_sw_interface_l2_bridge(hw_bvi_ifname, *it, true, VPP_API_PORT_TYPE_BVI) != 0) {
+            SWSS_LOG_ERROR("Failed again to re-attach %s to bridge domain %u", hw_bvi_ifname, *it);
+            ++it;
+            continue;
+        }
+
+        SWSS_LOG_NOTICE("%s is back in bridge domain %u", hw_bvi_ifname, *it);
+        it = m_unbridged_bvis.erase(it);
     }
 }
 
@@ -4863,6 +4892,7 @@ TunnelManager::remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data)
 
     // Delete the BVI + bridge domain.
     snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", tunnel_data.bd_id);
+    m_unbridged_bvis.erase(tunnel_data.bd_id);
     remove_decap_host_path(tunnel_data, hw_bvi_ifname);
     if (delete_bvi_interface(hw_bvi_ifname) != 0) {
         gone = false;

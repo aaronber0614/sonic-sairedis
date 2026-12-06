@@ -1625,6 +1625,9 @@ void SwitchVpp::serviceVxlanKeyRetry()
     // first, as a release it retries can free a key
     retryBridgePortProtectionCleanup();
 
+    // after it, as a decap it removes needs no BVI joined again
+    m_tunnel_mgr.retry_unbridged_bvis();
+
     for (int pass = 0; m_tunnel_mgr.take_vxlan_key_retry(pass < 4); pass++)
     {
         m_tunnel_mgr.retry_vxlan_decaps();

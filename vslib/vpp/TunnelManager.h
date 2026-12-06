@@ -150,6 +150,10 @@ namespace saivs
         // skipped where it is installed.
         void retry_vxlan_decaps();
 
+        // Join the decap BVIs VPP may have left out of their bridge domain,
+        // around a host tap pairing, to it again
+        void retry_unbridged_bvis();
+
         /**
          * @brief Get the tunnel interface index based on the given nexthop OID.
          *
@@ -573,6 +577,10 @@ namespace saivs
         // keeps its tunnel's key, so its delete and add are not noted.
         std::set<VxlanVppKey> m_vxlan_keys_wanted;
         bool m_vxlan_key_retry_due = false;
+
+        // The bridge domain IDs of decap BVIs VPP may have left out of their
+        // bridge domain, which then decapsulates nothing into the VRF
+        std::set<uint32_t> m_unbridged_bvis;
         std::set<VxlanVppKey> m_vxlan_keys_added;
         bool m_vxlan_key_notes_paused = false;
 
