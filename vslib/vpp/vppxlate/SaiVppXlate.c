@@ -2386,7 +2386,7 @@ static void vl_api_classify_set_interface_l2_tables_reply_t_handler(
     vl_api_classify_set_interface_l2_tables_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    complete_tagged_reply(msg->context, retval);
 }
 
 /* vlib API reply handler (get_next_index) */
@@ -8353,6 +8353,7 @@ static int vpp_classify_set_interface_l2_tables_internal(uint32_t sw_if_index,
     vat_main_t *vam = &vat_main;
     vl_api_classify_set_interface_l2_tables_t *mp;
     char interface_name[64] = "<unknown>";
+    uint32_t context;
     int ret;
 
     if (sw_if_index == (u32) -1) {
@@ -8375,9 +8376,20 @@ static int vpp_classify_set_interface_l2_tables_internal(uint32_t sw_if_index,
         INTF_TABLE_UNLOCK();
     }
 
+    /*
+     * Tagged, so that the late reply to a bind that timed out can't pass for
+     * the unbind that follows it: a table is deleted only once it is unbound.
+     */
+    context = store_ptr(&ret);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
+
     __plugin_msg_base = classify_msg_id_base;
 
     M (CLASSIFY_SET_INTERFACE_L2_TABLES, mp);
+    mp->context = context;
     mp->sw_if_index = htonl(sw_if_index);
     mp->ip4_table_index = htonl(ip4_table_index);
     mp->ip6_table_index = htonl(ip6_table_index);
@@ -8385,7 +8397,8 @@ static int vpp_classify_set_interface_l2_tables_internal(uint32_t sw_if_index,
     mp->is_input = is_input ? 1 : 0;
 
     S (mp);
-    WR (ret);
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) hwif %s sw_if_index %u", __func__,
                             ret, interface_name, sw_if_index); }

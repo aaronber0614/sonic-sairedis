@@ -4804,32 +4804,34 @@ TunnelManager::create_vxlan_decap_term(
             rollback_bd_bvi();
             return SAI_STATUS_FAILURE;
         }
-        if (vpp_classify_set_interface_l2_tables_by_index(
+        // A bind whose reply was lost may have been applied, so unbind
+        // before the table goes.
+        tunnel_data.l2_output_drop_table_index = table_index;
+        const int bind_rv = vpp_classify_set_interface_l2_tables_by_index(
                 tunnel_data.sw_if_index, table_index, table_index,
-                table_index, false /* output */) != 0) {
-            SWSS_LOG_ERROR("VXLAN decap term: failed to bind output guard for VNI %u", vni);
-            vpp_classify_table_delete(table_index);
-            tunnel_kept = remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS;
+                table_index, false /* output */);
+        if (bind_rv != 0) {
+            SWSS_LOG_ERROR("VXLAN decap term: failed (%d) to bind output guard for VNI %u",
+                           bind_rv, vni);
+            // Only a bind that timed out (-99) or ended without its reply
+            // (-EAGAIN) may have been applied; one VPP refused, or that was
+            // never sent, changed nothing, so its table goes without an
+            // unbind that could keep the tunnel.
+            if (bind_rv != -99 && bind_rv != -EAGAIN) {
+                tunnel_data.l2_output_drop_table_index = ~0u;
+                vpp_classify_table_delete(table_index);
+            }
+            remove_output_guard_and_tunnel(req, tunnel_data, tunnel_kept);
             rollback_bd_bvi();
             return SAI_STATUS_FAILURE;
         }
-        tunnel_data.l2_output_drop_table_index = table_index;
     }
-    auto remove_output_guard = [&]() {
-        SWSS_LOG_ENTER();
-        if (vpp_classify_set_interface_l2_tables_by_index(
-                tunnel_data.sw_if_index, ~0u, ~0u, ~0u, false /* output */) == 0) {
-            vpp_classify_table_delete(tunnel_data.l2_output_drop_table_index);
-        }
-        tunnel_data.l2_output_drop_table_index = ~0u;
-    };
 
     // Bridge the tunnel into the BD so decapped frames reach the BVI.
     if (set_sw_interface_l2_bridge_by_index(tunnel_data.sw_if_index, bd_id, true,
                                             VPP_API_PORT_TYPE_NORMAL) != 0) {
         SWSS_LOG_ERROR("VXLAN decap term: failed to bridge tunnel for VNI %u", vni);
-        remove_output_guard();
-        tunnel_kept = remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS;
+        remove_output_guard_and_tunnel(req, tunnel_data, tunnel_kept);
         rollback_bd_bvi();
         return SAI_STATUS_FAILURE;
     }
@@ -4840,8 +4842,7 @@ TunnelManager::create_vxlan_decap_term(
         SWSS_LOG_ERROR("VXLAN decap term: failed to add VRF0 local-receive for VNI %u", vni);
         set_sw_interface_l2_bridge_by_index(tunnel_data.sw_if_index, bd_id, false,
                                             VPP_API_PORT_TYPE_NORMAL);
-        remove_output_guard();
-        tunnel_kept = remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS;
+        remove_output_guard_and_tunnel(req, tunnel_data, tunnel_kept);
         rollback_bd_bvi();
         return SAI_STATUS_FAILURE;
     }
@@ -4850,6 +4851,36 @@ TunnelManager::create_vxlan_decap_term(
     SWSS_LOG_NOTICE("VXLAN decap term: installed VTEP decap VNI %u bd %u sw_if %u",
                     vni, bd_id, tunnel_data.sw_if_index);
     return SAI_STATUS_SUCCESS;
+}
+
+/*
+ * VPP keeps the L2 output classify tables of an interface it deletes outside
+ * a bridge domain, and a later interface can take its sw_if_index. So while
+ * the guard may still be bound, the table and the tunnel are both kept: the
+ * table is not freed under a binding, and the binding outlives no tunnel.
+ */
+void
+TunnelManager::remove_output_guard_and_tunnel(
+        _In_ vpp_vxlan_tunnel_t& req,
+        _Inout_ TunnelVPPData& tunnel_data,
+        _Out_ bool& tunnel_kept)
+{
+    SWSS_LOG_ENTER();
+
+    const uint32_t table_index = tunnel_data.l2_output_drop_table_index;
+
+    tunnel_data.l2_output_drop_table_index = ~0u;
+    if (table_index != ~0u) {
+        if (vpp_classify_set_interface_l2_tables_by_index(
+                tunnel_data.sw_if_index, ~0u, ~0u, ~0u, false /* output */) != 0) {
+            SWSS_LOG_ERROR("VXLAN decap term: failed to unbind output guard %u from sw_if %u; "
+                           "VPP keeps both", table_index, tunnel_data.sw_if_index);
+            tunnel_kept = true;
+            return;
+        }
+        vpp_classify_table_delete(table_index);
+    }
+    tunnel_kept = remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) != SAI_STATUS_SUCCESS;
 }
 
 sai_status_t
@@ -4880,15 +4911,11 @@ TunnelManager::remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data)
 
     set_sw_interface_l2_bridge_by_index(tunnel_data.sw_if_index, tunnel_data.bd_id,
                                         false, VPP_API_PORT_TYPE_NORMAL);
-    if (tunnel_data.l2_output_drop_table_index != ~0u &&
-        vpp_classify_set_interface_l2_tables_by_index(
-            tunnel_data.sw_if_index, ~0u, ~0u, ~0u, false /* output */) == 0) {
-        vpp_classify_table_delete(tunnel_data.l2_output_drop_table_index);
-    }
-    tunnel_data.l2_output_drop_table_index = ~0u;
     // the ID names the tunnel's placeholder, so it stays out of use while
     // VPP may still have the tunnel
-    bool gone = remove_vpp_vxlan_encap(req, tunnel_data, /*skip_neighbor=*/true) == SAI_STATUS_SUCCESS;
+    bool tunnel_kept = false;
+    remove_output_guard_and_tunnel(req, tunnel_data, tunnel_kept);
+    bool gone = !tunnel_kept;
 
     // Delete the BVI + bridge domain.
     snprintf(hw_bvi_ifname, sizeof(hw_bvi_ifname), "bvi%u", tunnel_data.bd_id);

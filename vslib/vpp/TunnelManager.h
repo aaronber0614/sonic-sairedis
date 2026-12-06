@@ -641,6 +641,13 @@ namespace saivs
         // Tear down one VTEP decap installed by create_vxlan_decap_term.
         sai_status_t remove_vxlan_decap_term(_In_ TunnelVPPData& tunnel_data);
 
+        // Unbind and delete a decap term's output guard, then delete its
+        // tunnel. tunnel_kept is set when VPP may still have the tunnel.
+        void remove_output_guard_and_tunnel(
+                        _In_ vpp_vxlan_tunnel_t& req,
+                        _Inout_ TunnelVPPData& tunnel_data,
+                        _Out_ bool& tunnel_kept);
+
         // Add/remove a VRF0 (underlay) local-receive route for a secondary VTEP
         // IP so outer VXLAN packets to it are punted to vxlan-input.
         sai_status_t vxlan_secondary_vtep_local_receive(
