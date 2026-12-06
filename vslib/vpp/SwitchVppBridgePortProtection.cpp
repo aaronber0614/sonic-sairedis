@@ -195,8 +195,10 @@ sai_status_t SwitchVpp::stripBridgePortProtectionForVlan(
 
     auto cur = m_bp_protection.find(bridgePortId);
 
-    // VPP holds no member of it
-    if (cur == m_bp_protection.end() || (cur->second.members.empty() && cur->second.synced))
+    // VPP holds no member of it, or holds it inactive, sending frames as
+    // usual until a sync activates it for the port's VLANs then
+    if (cur == m_bp_protection.end() ||
+            (cur->second.synced && (cur->second.members.empty() || !cur->second.active)))
     {
         return SAI_STATUS_SUCCESS;
     }
@@ -256,10 +258,12 @@ sai_status_t SwitchVpp::stripBridgePortProtectionForVlan(
         cur->second.members.swap(stripped);
         cur->second.synced = false;
 
-        SWSS_LOG_ERROR("bridge port %s: protection may still carry members of another VRF, refusing a member of VLAN %s",
+        SWSS_LOG_ERROR("bridge port %s: protection may still carry members of another VRF, refusing a member of VLAN %s for now",
                 sid.c_str(), sai_serialize_object_id(vlanId).c_str());
 
-        return SAI_STATUS_FAILURE;
+        // orchagent drops a create that fails otherwise, and retries one
+        // short of resources; the next try strips again
+        return SAI_STATUS_INSUFFICIENT_RESOURCES;
     }
 
     SWSS_LOG_NOTICE("bridge port %s: protection on sw_if_index %u without members ahead of a VLAN of another VRF",

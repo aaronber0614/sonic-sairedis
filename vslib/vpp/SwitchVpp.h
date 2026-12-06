@@ -2482,9 +2482,13 @@ namespace saivs
              * Before the bridge port joins vlanId: VPP's node covers the new
              * member as it joins, ahead of the sync after it, so when the VLAN
              * is in another VRF than the members VPP may hold carry (an SVI's,
-             * else the default one), push the entry without them. If VPP
-             * refuses, the members stay listed and the entry out of step, and
-             * this fails: the member must not join. tried tells whether a push
+             * else the default one), push the entry without them. An entry in
+             * step and inactive needs none: VPP sends frames as usual through
+             * it, and an activation is a sync, which takes the new VLAN into
+             * account. If VPP refuses, the members stay listed and the entry
+             * out of step, and this fails with INSUFFICIENT_RESOURCES, the
+             * status orchagent retries a create on: the member must not join
+             * now, but the next try strips again. tried tells whether a push
              * was tried, so a caller that doesn't go on syncs again.
              */
             sai_status_t stripBridgePortProtectionForVlan(
