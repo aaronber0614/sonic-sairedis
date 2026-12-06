@@ -712,6 +712,11 @@ extern "C" int __wrap_configure_lcp_interface(const char *name, const char *host
 extern "C" int __wrap_set_sw_interface_l2_bridge(const char *name, uint32_t bd_id, bool add, uint32_t port_type)
 {
     SWSS_LOG_ENTER();
+    if (add && name && vppMock().bridgeJoinsRefused.count(name))
+    {
+        vppMock().calls.push_back({"set_sw_interface_l2_bridge", name, bd_id, port_type, add});
+        return -1;
+    }
     if (add)
     {
         vppMock().bridgePorts.insert(name);

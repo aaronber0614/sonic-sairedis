@@ -8514,6 +8514,39 @@ TEST_F(SwitchVppDecapHostPath, DecapTermBviGetsAndTearsDownHostPath)
     EXPECT_EQ((std::vector<std::string>{"tap_" + bvi}), m_deletedRedirects);
 }
 
+/*
+ * A decap term removed while VPP keeps its BVI out of its bridge domain
+ * after the pairing takes the BVI with it, so it is not joined again.
+ */
+TEST_F(SwitchVppDecapHostPath, DecapTermBviOutOfItsBridgeDomainGoesWithIt)
+{
+    sai_object_id_t port0 = registerPhysicalPort("TenGigabitEthernet0/0/0", "Ethernet0");
+
+    vppMock().calls.clear();
+
+    sai_object_id_t decapEntry;
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 4000, &decapEntry));
+
+    auto bvi = decapBvi();
+
+    m_kernelMasters["Ethernet0.100"] = "Vrft";
+    vppMock().bridgeJoinsRefused.insert(bvi);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubPortRif(m_vrB, port0, 100));
+    ASSERT_NE(-1, vppCallIndex("configure_lcp_interface", bvi + " tap_" + bvi));
+
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(decapEntry)));
+    ASSERT_NE(-1, vppCallIndex("delete_bvi_interface", bvi));
+
+    vppMock().bridgeJoinsRefused.clear();
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createSubPortRif(m_vrB, port0, 101));
+    EXPECT_EQ(-1, vppCallIndex("set_sw_interface_l2_bridge", bvi));
+}
+
 TEST_F(SwitchVppDecapHostPath, TcRedirectToVrfRewritesPacketTypeToHost)
 {
     vppMock().kernelCommands.clear();
@@ -8924,6 +8957,72 @@ class SwitchVppBridgePortProtectionVpp : public SwitchVppTunnelNexthop
                     m_sw->create(SAI_OBJECT_TYPE_NEXT_HOP, sid(nh), m_switchId, 3, attrs));
 
             return nh;
+        }
+
+        // A protection path to 10.0.0.2 whose decap BVI a router interface
+        // of m_vrA, with its kernel netdev in a VRF, pairs with a host tap;
+        // its name and bridge domain ID
+        std::pair<std::string, uint32_t> protectWithAHostPathToCome()
+        {
+            SWSS_LOG_ENTER();
+
+            // the kernel VRF comes after the decap, with the router interface
+            auto kernelVrf = std::make_shared<bool>(false);
+
+            m_sw->m_tunnel_mgr.m_netdev_master = [kernelVrf](const std::string& netdev)
+            {
+                SWSS_LOG_ENTER();
+
+                return *kernelVrf && netdev.rfind("Vlan", 0) == 0 ? std::string("Vrft") : std::string();
+            };
+
+            m_sw->m_tunnel_mgr.m_disable_ipv6 = [](const std::string&)
+            {
+                SWSS_LOG_ENTER();
+
+                return SAI_STATUS_SUCCESS;
+            };
+
+            m_sw->m_tunnel_mgr.m_add_tc_redirect = [](const std::string&, const std::string&)
+            {
+                SWSS_LOG_ENTER();
+
+                return SAI_STATUS_SUCCESS;
+            };
+
+            auto group = createGroup();
+
+            addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+            auto bvis = vppCallsTo("create_bvi_interface");
+
+            EXPECT_EQ(1u, bvis.size());
+
+            uint32_t bd = bvis.empty() ? 0 : bvis[0].id;
+
+            EXPECT_EQ(0u, vppMock().lcpPairs.count("bvi" + std::to_string(bd)));
+
+            *kernelVrf = true;
+
+            return {"bvi" + std::to_string(bd), bd};
+        }
+
+        // the joins of name to its bridge domain since the calls were cleared
+        size_t bridgeJoinsOf(
+                const std::string& name)
+        {
+            SWSS_LOG_ENTER();
+
+            size_t joins = 0;
+
+            for (const auto& c: vppCallsTo("set_sw_interface_l2_bridge"))
+            {
+                joins += c.name == name && c.flag;
+            }
+
+            return joins;
         }
 
         sai_object_id_t createGroup()
@@ -12790,6 +12889,109 @@ TEST_F(SwitchVppBridgePortProtectionVpp, LostDetachReplyKeepsTheDecapBridged)
     ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrA, 201));
     EXPECT_EQ(1u, vppMock().lcpPairs.count(bvi));
     EXPECT_EQ(1u, vppMock().bdMembers[bd].count(bvi));
+}
+
+/*
+ * VPP may refuse to put the BVI back in its bridge domain after the host
+ * tap's pairing. The pairing keeps later RIFs from trying again, so the BVI
+ * is joined again after each request until VPP takes it, and the tunnel
+ * decapsulates into the VRF again.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, ABviVppRefusesBackAfterPairingIsJoinedAfterARequest)
+{
+    auto host = protectWithAHostPathToCome();
+    const std::string bvi = host.first;
+    const uint32_t bd = host.second;
+
+    vppMock().bridgeJoinsRefused.insert(bvi);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrA, 200));
+    EXPECT_EQ(1u, vppMock().lcpPairs.count(bvi));
+    EXPECT_EQ(0u, vppMock().bdMembers[bd].count(bvi));
+
+    // still refused: tried again, still out
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrA, 201));
+    EXPECT_EQ(1u, bridgeJoinsOf(bvi));
+    EXPECT_EQ(0u, vppMock().bdMembers[bd].count(bvi));
+
+    vppMock().bridgeJoinsRefused.clear();
+    vppMock().calls.clear();
+
+    createGroup();
+    EXPECT_EQ(1u, bridgeJoinsOf(bvi));
+    EXPECT_EQ(1u, vppMock().bdMembers[bd].count(bvi));
+    EXPECT_EQ(1u, vppMock().lcpPairs.count(bvi));
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+
+    // in again: no more tries
+    vppMock().calls.clear();
+
+    createGroup();
+    EXPECT_EQ(0u, bridgeJoinsOf(bvi));
+}
+
+/*
+ * When VPP refuses to put back a BVI whose detach reply was lost, the BVI is
+ * joined again after the next request too, before any RIF pairs it.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, ABviVppRefusesBackAfterALostDetachIsJoinedAfterARequest)
+{
+    auto host = protectWithAHostPathToCome();
+    const std::string bvi = host.first;
+    const uint32_t bd = host.second;
+
+    vppMock().bridgeLeaveRepliesLost.insert(bvi);
+    vppMock().bridgeJoinsRefused.insert(bvi);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrA, 200));
+    EXPECT_EQ(0u, vppMock().lcpPairs.count(bvi));
+    EXPECT_EQ(0u, vppMock().bdMembers[bd].count(bvi));
+
+    vppMock().bridgeLeaveRepliesLost.clear();
+    vppMock().bridgeJoinsRefused.clear();
+    vppMock().calls.clear();
+
+    createGroup();
+    EXPECT_EQ(1u, bridgeJoinsOf(bvi));
+    EXPECT_EQ(1u, vppMock().bdMembers[bd].count(bvi));
+    EXPECT_EQ(0u, vppMock().lcpPairs.count(bvi));
+}
+
+/*
+ * A decap removed while its BVI is out of its bridge domain takes the BVI
+ * with it, so it is not joined again.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, ABviOutOfItsBridgeDomainGoesWithItsDecap)
+{
+    auto host = protectWithAHostPathToCome();
+    const std::string bvi = host.first;
+    const uint32_t bd = host.second;
+
+    vppMock().bridgeJoinsRefused.insert(bvi);
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrA, 200));
+    EXPECT_EQ(0u, vppMock().bdMembers[bd].count(bvi));
+
+    vppMock().calls.clear();
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+
+    bool deleted = false;
+
+    for (const auto& c: vppCallsTo("delete_bvi_interface"))
+    {
+        deleted = deleted || c.name == bvi;
+    }
+
+    ASSERT_TRUE(deleted);
+
+    vppMock().bridgeJoinsRefused.clear();
+    vppMock().calls.clear();
+
+    createGroup();
+    EXPECT_EQ(0u, bridgeJoinsOf(bvi));
 }
 
 /*

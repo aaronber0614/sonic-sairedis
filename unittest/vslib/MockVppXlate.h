@@ -162,6 +162,9 @@ struct VppMock
     // VPP takes these interfaces out of their bridge domain, but
     // set_sw_interface_l2_bridge() times out on the reply
     std::set<std::string> bridgeLeaveRepliesLost;
+    // VPP refuses to join these interfaces to their bridge domain, changing
+    // nothing
+    std::set<std::string> bridgeJoinsRefused;
     // VPP joins an interface to its bridge domain, but
     // set_sw_interface_l2_bridge_by_index() times out on the reply
     bool joinByIndexReplyLost = false;
