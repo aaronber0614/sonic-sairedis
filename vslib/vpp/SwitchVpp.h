@@ -2376,6 +2376,13 @@ namespace saivs
             sai_status_t removeBridgePortProtection(
                     _In_ sai_object_id_t bridgePortId);
 
+            // Take what VPP may hold of the bridge port's pushes off one
+            // interface: sync in its place another bridge port protected
+            // there, or delete it. Fails while VPP may still hold it.
+            sai_status_t dropBridgePortProtectionOn(
+                    _In_ sai_object_id_t bridgePortId,
+                    _In_ uint32_t sw_if_index);
+
             /*
              * Resync the bridge ports that have a protection entry, or only
              * those using group nhgId. Every one is synced; a failure is logged
@@ -2453,13 +2460,32 @@ namespace saivs
                     _In_ uint32_t sw_if_index,
                     _In_ sai_object_id_t bridgePortId) const;
 
+            // Whether the bridge port's entry is only waiting to be deleted:
+            // the bridge port is gone, or has no protection group
+            bool bridgePortProtectionLeft(
+                    _In_ sai_object_id_t bridgePortId);
+
+            std::vector<sai_object_id_t> bridgePortProtectionsLeft();
+
             /*
-             * After a request, retry what failed cleanup left, so it doesn't
-             * wait for a protection change that may never come: the entries
-             * of bridge ports that are gone (a failed create's), and failed
-             * tunnel releases.
+             * VPP covers a VLAN member's sub-interface with the entry it holds
+             * on the port as it joins: refuse the member, for orchagent to
+             * retry, while VPP may hold an entry left there.
              */
-            void retryBridgePortProtectionCleanup();
+            sai_status_t checkBridgePortProtectionLeftForVlan(
+                    _In_ sai_object_id_t bridgePortId,
+                    _In_ sai_object_id_t vlanId);
+
+            /*
+             * Before and after a request, outside its transaction, retry what
+             * failed cleanup left, so it doesn't wait for a protection change
+             * that may never come: the entries of bridge ports that are gone
+             * (a failed create's) or have no group (a failed attach's), and,
+             * with releases, failed tunnel releases. Before a request, a
+             * tunnel it may take again is left alone.
+             */
+            void retryBridgePortProtectionCleanup(
+                    _In_ bool releases = true);
 
             struct BridgePortProtection
             {
@@ -2526,6 +2552,9 @@ namespace saivs
 
             // tunnel references whose release failed, to retry
             std::vector<std::pair<sai_object_id_t, TunnelManager::L2TunnelKey>> m_bp_protection_unreleased;
+
+            // releases wait in m_bp_protection_unreleased, for after a request
+            bool m_bp_protection_defer_releases = false;
 
         protected: // switch capability related
             virtual sai_status_t set_acl_capabilities() override;

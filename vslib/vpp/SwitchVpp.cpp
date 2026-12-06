@@ -1644,6 +1644,9 @@ sai_status_t SwitchVpp::create(
     // not part of the request, so outside its transaction
     serviceDeferredOperStatusResync();
 
+    // ahead of the request too, so it doesn't build on what VPP has since let go
+    retryBridgePortProtectionCleanup(false);
+
     sai_status_t status;
 
     {
@@ -1915,7 +1918,13 @@ sai_status_t SwitchVpp::create_dispatch(
         bool stripped = false;
         sai_status_t created = SAI_STATUS_SUCCESS;
 
-        if (bp != nullptr && vlan != nullptr && m_bp_protection.count(bp->value.oid))
+        if (bp != nullptr && vlan != nullptr)
+        {
+            created = checkBridgePortProtectionLeftForVlan(bp->value.oid, vlan->value.oid);
+        }
+
+        if (created == SAI_STATUS_SUCCESS && bp != nullptr && vlan != nullptr &&
+                m_bp_protection.count(bp->value.oid))
         {
             created = stripBridgePortProtectionForVlan(bp->value.oid, vlan->value.oid, stripped);
         }
@@ -2343,6 +2352,9 @@ sai_status_t SwitchVpp::remove(
 
     // not part of the request, so outside its transaction
     serviceDeferredOperStatusResync();
+
+    // ahead of the request too, so it doesn't build on what VPP has since let go
+    retryBridgePortProtectionCleanup(false);
 
     sai_status_t status;
 
@@ -2963,6 +2975,9 @@ sai_status_t SwitchVpp::set(
 
     // not part of the request, so outside its transaction
     serviceDeferredOperStatusResync();
+
+    // ahead of the request too, so it doesn't build on what VPP has since let go
+    retryBridgePortProtectionCleanup(false);
 
     sai_status_t status;
 
