@@ -12961,9 +12961,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, RemovingTheBridgePortThatPushedLastPush
 /*
  * VPP applies the push for a bridge port created with its group but fails
  * it, and fails the delete after it, which leaves an active entry for a
- * bridge port that is not. Creating another bridge port on that port, with
- * no group, deletes it after the request, so the port isn't left dropping
- * its traffic.
+ * bridge port that is not. The next request, here another bridge port on
+ * that port with no group, deletes it, so the port isn't left dropping its
+ * traffic.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, EntryAFailedCreateLeftGoesAfterTheNextRequest)
 {
@@ -12976,6 +12976,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, EntryAFailedCreateLeftGoesAfterTheNextR
     battrs.emplace_back();
     battrs.back().id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
     battrs.back().value.oid = group;
+    battrs.emplace_back();
+    battrs.back().id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+    battrs.back().value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
 
     vppMock().l2ProtSetScript.emplace_back(-EIO, true);
     vppMock().l2ProtDelResult = -EIO;
@@ -12985,6 +12988,7 @@ TEST_F(SwitchVppBridgePortProtectionVpp, EntryAFailedCreateLeftGoesAfterTheNextR
 
     ASSERT_EQ(1u, m_sw->m_bp_protection.count(failed));
     ASSERT_NE(nullptr, vppEntry(8));
+    EXPECT_TRUE(vppEntry(8)->active);
 
     auto bp = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
 
@@ -12994,6 +12998,120 @@ TEST_F(SwitchVppBridgePortProtectionVpp, EntryAFailedCreateLeftGoesAfterTheNextR
                 static_cast<uint32_t>(battrs.size()), battrs.data()));
     EXPECT_EQ(0u, m_sw->m_bp_protection.count(failed));
     EXPECT_EQ(nullptr, vppEntry(8));
+}
+
+/*
+ * An active entry a failed create left on the port of a bridge port with no
+ * group would cover a VLAN sub-interface of that bridge port as it joins. The
+ * member is refused while VPP fails the delete; once VPP recovers, the
+ * cleanup ahead of the next request deletes the entry before it joins.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, AVlanMemberWaitsForTheEntryAFailedCreateLeft)
+{
+    auto vlan = createVlan(300);
+    auto failed = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+    auto battrs = bridgePortAttrs(m_port);
+
+    battrs.emplace_back();
+    battrs.back().id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+    battrs.back().value.oid = createGroup();
+    battrs.emplace_back();
+    battrs.back().id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE;
+    battrs.back().value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
+
+    vppMock().l2ProtSetScript.emplace_back(-EIO, true);
+    vppMock().l2ProtDelResult = -EIO;
+    EXPECT_NE(SAI_STATUS_SUCCESS, m_sw->create(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(failed), m_switchId,
+                static_cast<uint32_t>(battrs.size()), battrs.data()));
+
+    ASSERT_EQ(1u, m_sw->m_bp_protection.count(failed));
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_TRUE(vppEntry()->active);
+
+    sai_object_id_t member;
+
+    EXPECT_EQ(SAI_STATUS_INSUFFICIENT_RESOURCES, createTaggedVlanMember(vlan, m_bp, member));
+    EXPECT_EQ(0u, vppMock().l2ProtAtBridgeJoin.count("bobm1.300"));
+
+    vppMock().l2ProtDelResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTaggedVlanMember(vlan, m_bp, member));
+    EXPECT_EQ(1u, vppMock().l2ProtAtBridgeJoin.count("bobm1.300"));
+    EXPECT_EQ(nullptr, vppEntryAtJoin("bobm1.300"));
+    EXPECT_EQ(0u, m_sw->m_bp_protection.count(failed));
+    EXPECT_EQ(nullptr, vppEntry());
+}
+
+/*
+ * An entry a failed group set left is pushed to the port's new VPP
+ * interface by another failed set, whose delete there fails too, so VPP
+ * may hold it on the new interface as well: a VLAN member, whose
+ * sub-interface is on the new interface, waits for the delete there too.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, AVlanMemberWaitsForALeftEntryVppMayHoldOnTheNewInterface)
+{
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setAdminMode(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION));
+
+    auto vlan = createVlan(300);
+    auto group = createGroup();
+
+    vppMock().l2ProtSetScript.emplace_back(-EIO, true);
+    vppMock().l2ProtDelResult = -EIO;
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_EQ(1u, m_sw->m_bp_protection.count(m_bp));
+    ASSERT_EQ(PORT_SW_IF_INDEX, m_sw->m_bp_protection.at(m_bp).sw_if_index);
+
+    const uint32_t moved = PORT_SW_IF_INDEX + 100;
+
+    vppMock().swIfIndexByName["bobm1"] = moved;
+    vppMock().l2ProtSetScript.emplace_back(-EIO, true);
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_EQ(PORT_SW_IF_INDEX, m_sw->m_bp_protection.at(m_bp).sw_if_index);
+    ASSERT_NE(nullptr, vppEntry(moved));
+    ASSERT_EQ(1u, m_sw->m_bp_protection_holders.at(moved).count(m_bp));
+
+    sai_object_id_t member;
+
+    EXPECT_EQ(SAI_STATUS_INSUFFICIENT_RESOURCES, createTaggedVlanMember(vlan, m_bp, member));
+    EXPECT_EQ(0u, vppMock().l2ProtAtBridgeJoin.count("bobm1.300"));
+
+    vppMock().l2ProtDelResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createTaggedVlanMember(vlan, m_bp, member));
+    ASSERT_EQ(1u, vppMock().l2ProtAtBridgeJoin.count("bobm1.300"));
+    EXPECT_EQ(0u, vppMock().l2ProtAtBridgeJoin.at("bobm1.300").count(moved));
+    EXPECT_EQ(0u, m_sw->m_bp_protection.count(m_bp));
+    EXPECT_EQ(nullptr, vppEntry(moved));
+    EXPECT_EQ(nullptr, vppEntry());
+}
+
+/*
+ * VPP applies the push for a group set on a bridge port in protection mode
+ * but fails it, and fails the delete after it: the bridge port is left with
+ * no group but VPP with an active entry. The next request deletes it, so the
+ * port isn't left dropping its traffic.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, EntryAFailedGroupSetLeftGoesAfterTheNextRequest)
+{
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setAdminMode(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION));
+
+    auto group = createGroup();
+
+    vppMock().l2ProtSetScript.emplace_back(-EIO, true);
+    vppMock().l2ProtDelResult = -EIO;
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
+
+    EXPECT_EQ(SAI_NULL_OBJECT_ID, bridgePortAttr(SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID).oid);
+    ASSERT_EQ(1u, m_sw->m_bp_protection.count(m_bp));
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_TRUE(vppEntry()->active);
+
+    vppMock().l2ProtDelResult = 0;
+
+    createGroup();
+
+    EXPECT_EQ(0u, m_sw->m_bp_protection.count(m_bp));
+    EXPECT_EQ(nullptr, vppEntry());
 }
 
 /*
@@ -14198,6 +14316,51 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedTunnelReleaseIsRetried)
 }
 
 /*
+ * An entry a failed create left, removed before the next request, leaves a
+ * failed tunnel release for after the request, which may take the tunnel
+ * again rather than make it anew.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, AnEntryLeftGoingBeforeARequestLeavesTheReleaseForAfterIt)
+{
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+
+    vppMock().vxlanTunnelDelResult = -EIO;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    ASSERT_TRUE(tunnelUp("10.0.0.2"));
+    ASSERT_EQ(1u, m_sw->m_bp_protection_unreleased.size());
+
+    auto port = registerPort("bobm2", "Ethernet8", 8);
+    auto failed = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+    auto battrs = bridgePortAttrs(port);
+
+    battrs.emplace_back();
+    battrs.back().id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+    battrs.back().value.oid = createGroup();
+
+    vppMock().l2ProtSetScript.emplace_back(-EIO, true);
+    vppMock().l2ProtDelResult = -EIO;
+    EXPECT_NE(SAI_STATUS_SUCCESS, m_sw->create(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(failed), m_switchId,
+                static_cast<uint32_t>(battrs.size()), battrs.data()));
+    ASSERT_EQ(1u, m_sw->m_bp_protection.count(failed));
+    ASSERT_NE(nullptr, vppEntry(8));
+
+    vppMock().l2ProtDelResult = 0;
+    vppMock().vxlanTunnelDelResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    EXPECT_EQ(0u, m_sw->m_bp_protection.count(failed));
+    EXPECT_EQ(nullptr, vppEntry(8));
+    EXPECT_EQ(1u, tunnelAdds());
+    EXPECT_TRUE(tunnelUp("10.0.0.2"));
+    EXPECT_TRUE(m_sw->m_bp_protection_unreleased.empty());
+}
+
+/*
  * A decap VPP fails to restore, after it refused the tunnel delete, leaves
  * no bridge domain ID behind: another tunnel's decap can take the ID, and
  * the retried release must not delete that decap.
@@ -14231,19 +14394,20 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedDecapRestoreLeavesNoStaleBridgeDo
     EXPECT_EQ(0u, vppMock().interfaces.count(bvi));
     ASSERT_EQ(1u, m_sw->m_bp_protection_unreleased.size());
 
-    vppMock().vxlanTunnelDelResult = 0;
-    vppMock().adminUpFailures.clear();
-
+    // made while VPP still fails the release, which every request retries
     auto other = createGroup();
 
     addGroupMember(other, createProtectionNexthop("10.0.0.3"));
 
-    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(other));
-    ASSERT_TRUE(tunnelUp("10.0.0.3"));
-    ASSERT_EQ(1u, vppMock().interfaces.count(bvi));
+    ASSERT_EQ(1u, m_sw->m_bp_protection_unreleased.size());
+    ASSERT_EQ(0u, vppMock().interfaces.count(bvi));
 
-    // the resync for a new member retries the release
-    addGroupMember(other, createProtectionNexthop("10.0.0.4"));
+    vppMock().vxlanTunnelDelResult = 0;
+    vppMock().adminUpFailures.clear();
+
+    // the other tunnel's decap takes the ID, then the release is retried
+    // after the request
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(other));
 
     EXPECT_TRUE(m_sw->m_bp_protection_unreleased.empty());
     EXPECT_FALSE(tunnelUp("10.0.0.2"));
@@ -15100,6 +15264,187 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedRetryDeletesThePlaceholderItPushe
     EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
     EXPECT_EQ(nullptr, vppEntry());
     EXPECT_EQ(0u, m_sw->m_bp_protection.count(m_bp));
+}
+
+/*
+ * Removing the group after a failed move to the port's new VPP interface,
+ * whose delete failed too, deletes the push VPP may hold there as well as
+ * the entry on the interface it was last pushed on.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, RemovalAfterAFailedMoveDeletesThePushOnTheNewInterface)
+{
+    auto groupA = createGroup();
+
+    addGroupMember(groupA, createProtectionNexthop("10.0.0.2"));
+
+    auto groupB = createGroup();
+
+    addGroupMember(groupB, createProtectionNexthop("10.0.0.3"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(groupA));
+    ASSERT_NE(nullptr, vppEntry());
+
+    const uint32_t moved = PORT_SW_IF_INDEX + 100;
+
+    vppMock().swIfIndexByName["bobm1"] = moved;
+    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    vppMock().l2ProtDelResult = -99;
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(groupB));
+    ASSERT_NE(nullptr, vppEntry(moved));
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
+
+    vppMock().l2ProtDelResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(SAI_NULL_OBJECT_ID));
+    EXPECT_EQ(nullptr, vppEntry(moved));
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_EQ(0u, m_sw->m_bp_protection.count(m_bp));
+    EXPECT_TRUE(m_sw->m_bp_protection_holders.empty());
+    EXPECT_FALSE(tunnelUp("10.0.0.2"));
+    EXPECT_FALSE(tunnelUp("10.0.0.3"));
+}
+
+/*
+ * Of two bridge ports on one port whose moves to the port's new VPP
+ * interface VPP applied but failed, with the deletes after them failing
+ * too, removing one deletes nothing VPP may hold for the other there: it
+ * syncs the other in its place.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, RemovalAfterFailedMovesKeepsTheOthersPushOnTheNewInterface)
+{
+    auto groupA = createGroup();
+
+    addGroupMember(groupA, createProtectionNexthop("10.0.0.2"));
+
+    auto groupB = createGroup();
+
+    addGroupMember(groupB, createProtectionNexthop("10.0.0.3"));
+
+    auto port = registerPort("bobm2", "Ethernet8", 8);
+
+    auto create = [&](sai_object_id_t& bp) {
+        bp = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+        auto battrs = bridgePortAttrs(port);
+
+        battrs.emplace_back();
+        battrs.back().id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+        battrs.back().value.oid = groupA;
+
+        return m_sw->create(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), m_switchId,
+                static_cast<uint32_t>(battrs.size()), battrs.data());
+    };
+
+    auto setGroupOf = [&](sai_object_id_t bp, sai_object_id_t group) {
+        sai_attribute_t attr;
+
+        attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+        attr.value.oid = group;
+
+        return m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), &attr);
+    };
+
+    sai_object_id_t first;
+    sai_object_id_t last;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, create(first));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, create(last));
+
+    const uint32_t moved = 8 + 100;
+
+    vppMock().swIfIndexByName["bobm2"] = moved;
+    vppMock().l2ProtDelResult = -99;
+
+    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroupOf(first, groupB));
+
+    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroupOf(last, groupB));
+
+    ASSERT_NE(nullptr, vppEntry(moved));
+    ASSERT_EQ(8u, m_sw->m_bp_protection.at(first).sw_if_index);
+    ASSERT_EQ(8u, m_sw->m_bp_protection.at(last).sw_if_index);
+    ASSERT_EQ(1u, m_sw->m_bp_protection_holders.at(moved).count(first));
+    ASSERT_EQ(1u, m_sw->m_bp_protection_holders.at(moved).count(last));
+
+    vppMock().l2ProtDelResult = 0;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(first)));
+    EXPECT_EQ(0u, m_sw->m_bp_protection.count(first));
+    EXPECT_NE(nullptr, vppEntry(moved));
+    EXPECT_TRUE(m_sw->m_bp_protection.at(last).synced);
+    EXPECT_EQ(moved, m_sw->m_bp_protection.at(last).sw_if_index);
+    EXPECT_EQ(nullptr, vppEntry(8));
+}
+
+/*
+ * After the same failed moves, the other bridge port synced on a third VPP
+ * interface of the port no longer uses its push on the second: removing one
+ * deletes the push VPP may hold there.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, RemovalAfterFailedMovesDeletesThePushTheOtherLeftBehind)
+{
+    auto groupA = createGroup();
+    auto groupB = createGroup();
+    auto port = registerPort("bobm2", "Ethernet8", 8);
+
+    auto create = [&](sai_object_id_t& bp) {
+        bp = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_BRIDGE_PORT, m_switchId);
+        auto battrs = bridgePortAttrs(port);
+
+        battrs.emplace_back();
+        battrs.back().id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+        battrs.back().value.oid = groupA;
+
+        return m_sw->create(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), m_switchId,
+                static_cast<uint32_t>(battrs.size()), battrs.data());
+    };
+
+    auto setGroupOf = [&](sai_object_id_t bp, sai_object_id_t group) {
+        sai_attribute_t attr;
+
+        attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+        attr.value.oid = group;
+
+        return m_sw->set(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(bp), &attr);
+    };
+
+    sai_object_id_t first;
+    sai_object_id_t last;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, create(first));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, create(last));
+
+    const uint32_t moved = 8 + 100;
+    const uint32_t third = 8 + 200;
+
+    vppMock().swIfIndexByName["bobm2"] = moved;
+    vppMock().l2ProtDelResult = -99;
+
+    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroupOf(first, groupB));
+
+    vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+    EXPECT_EQ(SAI_STATUS_FAILURE, setGroupOf(last, groupB));
+
+    ASSERT_NE(nullptr, vppEntry(moved));
+    ASSERT_EQ(1u, m_sw->m_bp_protection_holders.at(moved).count(last));
+
+    vppMock().l2ProtDelResult = 0;
+    vppMock().swIfIndexByName["bobm2"] = third;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroupOf(last, groupB));
+    ASSERT_TRUE(m_sw->m_bp_protection.at(last).synced);
+    ASSERT_EQ(third, m_sw->m_bp_protection.at(last).sw_if_index);
+    ASSERT_EQ(1u, m_sw->m_bp_protection_holders.at(moved).count(last));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_BRIDGE_PORT, sid(first)));
+    EXPECT_EQ(0u, m_sw->m_bp_protection.count(first));
+    EXPECT_EQ(nullptr, vppEntry(moved));
+    EXPECT_EQ(0u, m_sw->m_bp_protection_holders.count(moved));
+    EXPECT_NE(nullptr, vppEntry(third));
+    EXPECT_TRUE(m_sw->m_bp_protection.at(last).synced);
 }
 
 /*
