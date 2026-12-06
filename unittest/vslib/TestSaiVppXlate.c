@@ -43,6 +43,15 @@ static unsigned int setting_requests;
 static uint32_t setting_sent_context;
 
 /*
+ * Bridge join and leave requests put on the wire, the last one's tag and
+ * join flag, and whether its reply is lost
+ */
+static unsigned int bridge_requests;
+static uint32_t bridge_sent_context;
+static uint8_t bridge_sent_enable;
+static int bridge_reply_lost;
+
+/*
  * The late reply to an untagged request that timed out, read on the read
  * before the one with the pending request's reply (FOREIGN_REPLY_BEFORE), or
  * on the same read just after it (FOREIGN_REPLY_AFTER)
@@ -135,7 +144,7 @@ int __wrap_vl_socket_client_read(int wait)
     }
     if (request == NULL) {
         /* WR() reads on for a reply that never comes */
-        assert(classify_reply_lost || feature_reply_lost || vxlan_reply_lost);
+        assert(classify_reply_lost || feature_reply_lost || vxlan_reply_lost || bridge_reply_lost);
         return -1;
     }
     u16 msg_id = ntohs(request->_vl_msg_id);
@@ -225,6 +234,21 @@ int __wrap_vl_socket_client_read(int wait)
         reply.context = age->context;
         reply.retval = htonl((uint32_t)reply_status);
         vl_api_bridge_domain_set_mac_age_reply_t_handler(&reply);
+    } else if (msg_id == (u16)(VL_API_SW_INTERFACE_SET_L2_BRIDGE + l2_msg_id_base)) {
+        vl_api_sw_interface_set_l2_bridge_t *bridge = request_message;
+        vl_api_sw_interface_set_l2_bridge_reply_t reply = {0};
+        ++bridge_requests;
+        bridge_sent_context = bridge->context;
+        bridge_sent_enable = bridge->enable;
+        if (!bridge_reply_lost) {
+            /* the late reply to a leave that timed out: VPP did it */
+            reply.context = late_context;
+            vl_api_sw_interface_set_l2_bridge_reply_t_handler(&reply);
+            assert(!vat_main.result_ready);
+            reply.context = bridge->context;
+            reply.retval = htonl((uint32_t)reply_status);
+            vl_api_sw_interface_set_l2_bridge_reply_t_handler(&reply);
+        }
     } else if (msg_id == (u16)(VL_API_SONIC_EXT_TRIM_GLOBAL_SET + sonic_ext_trim_msg_id_base)) {
         vl_api_sonic_ext_trim_global_set_t *set = request_message;
         vl_api_sonic_ext_trim_global_set_reply_t reply = {0};
@@ -650,6 +674,60 @@ static int test_vxlan_tunnel_requests(void)
 }
 
 /*
+ * Bridge joins and leaves are tagged: the late success of a leave that timed
+ * out doesn't pass for the reply to the join back that follows, which VPP
+ * refuses.
+ */
+static int test_bridge_requests(void)
+{
+    socket_client_main_t socket = {0};
+    socket.socket_enable = 1;
+    vat_main.socket_client_main = &socket;
+    vpp_client_init = 1;
+    l2_msg_id_base = 6000;
+
+    reply_status = 0;
+    if (set_sw_interface_l2_bridge_by_index(30, 4096, true, VPP_API_PORT_TYPE_BVI) != 0 ||
+        bridge_requests != 1 || !bridge_sent_enable ||
+        bridge_sent_context == VPP_INVALID_CTX_INDEX || get_index_ptr(bridge_sent_context))
+        return 70;
+
+    /* a join to bridge domain 0 is not sent */
+    if (set_sw_interface_l2_bridge_by_index(30, 0, true, VPP_API_PORT_TYPE_BVI) != -EINVAL ||
+        bridge_requests != 1)
+        return 71;
+
+    /* VPP's reply to a leave is lost: the leave times out */
+    bridge_reply_lost = 1;
+    if (set_sw_interface_l2_bridge_by_index(30, 4096, false, VPP_API_PORT_TYPE_BVI) != -99 ||
+        bridge_requests != 2 || bridge_sent_enable || get_index_ptr(bridge_sent_context))
+        return 72;
+    bridge_reply_lost = 0;
+
+    /* its success comes while the join back is pending: the join gets VPP's refusal */
+    late_context = bridge_sent_context;
+    reply_status = -3;
+    if (set_sw_interface_l2_bridge_by_index(30, 4096, true, VPP_API_PORT_TYPE_BVI) != -3 ||
+        bridge_requests != 3 || !bridge_sent_enable || bridge_sent_context == late_context ||
+        get_index_ptr(bridge_sent_context))
+        return 73;
+    late_context = VPP_INVALID_CTX_INDEX;
+
+    /* with no context slot free, nothing is sent */
+    uint32_t held = idx_map.index_map;
+    idx_map.index_map = ~0u;
+    if (set_sw_interface_l2_bridge_by_index(30, 4096, true, VPP_API_PORT_TYPE_BVI) != -ENOMEM ||
+        bridge_requests != 3)
+        return 74;
+    idx_map.index_map = held;
+
+    reply_status = 0;
+    vec_free(socket.socket_tx_buffer);
+    vat_main.socket_client_main = NULL;
+    return 0;
+}
+
+/*
  * Every request whose reply handler completes it through
  * complete_tagged_reply() waits for its own reply: the late reply to an
  * untagged request that timed out, read first, ends none of their waits, and
@@ -712,6 +790,11 @@ static int test_foreign_replies(void)
     if (vpp_sonic_ext_trim_queue_set("bobm16", 7, true, 1000, 2000) != -3 ||
         setting_requests != 4 || get_index_ptr(setting_sent_context))
         return 67;
+
+    sent = bridge_requests;
+    if (set_sw_interface_l2_bridge("bobm16", 10, true, VPP_API_PORT_TYPE_NORMAL) != -3 ||
+        bridge_requests != sent + 1 || get_index_ptr(bridge_sent_context))
+        return 69;
 
     reply_status = 0;
     if (vpp_sonic_ext_trim_global_set(false, 256, 0, 0, 0, 7) != 0 || setting_requests != 5 ||
@@ -922,6 +1005,9 @@ int main(void)
     if (rc)
         return rc;
     rc = test_feature_queries();
+    if (rc)
+        return rc;
+    rc = test_bridge_requests();
     if (rc)
         return rc;
     return test_foreign_replies();
