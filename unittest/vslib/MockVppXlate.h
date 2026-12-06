@@ -355,6 +355,8 @@ struct VppMock
     unsigned int l2ProtSetCalls = 0;
     unsigned int l2ProtDelCalls = 0;
     std::map<uint32_t, L2Protection> l2Prot;
+    // l2Prot as each interface joined a bridge domain, by interface name
+    std::map<std::string, std::map<uint32_t, L2Protection>> l2ProtAtBridgeJoin;
 
     void reset();
     bool isAdminUp(const std::string& hwif) const;

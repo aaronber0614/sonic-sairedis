@@ -8715,7 +8715,21 @@ class SwitchVppBridgePortProtectionVpp : public SwitchVppTunnelNexthop
         {
             SWSS_LOG_ENTER();
 
-            auto member = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_VLAN_MEMBER, m_switchId);
+            sai_object_id_t member;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS, createTaggedVlanMember(vlan, bridgePort, member));
+
+            return member;
+        }
+
+        sai_status_t createTaggedVlanMember(
+                sai_object_id_t vlan,
+                sai_object_id_t bridgePort,
+                sai_object_id_t& member)
+        {
+            SWSS_LOG_ENTER();
+
+            member = m_mgr->allocateNewObjectId(SAI_OBJECT_TYPE_VLAN_MEMBER, m_switchId);
 
             sai_attribute_t attrs[3];
 
@@ -8726,10 +8740,7 @@ class SwitchVppBridgePortProtectionVpp : public SwitchVppTunnelNexthop
             attrs[2].id = SAI_VLAN_MEMBER_ATTR_VLAN_TAGGING_MODE;
             attrs[2].value.s32 = SAI_VLAN_TAGGING_MODE_TAGGED;
 
-            EXPECT_EQ(SAI_STATUS_SUCCESS,
-                    m_sw->create(SAI_OBJECT_TYPE_VLAN_MEMBER, sid(member), m_switchId, 3, attrs));
-
-            return member;
+            return m_sw->create(SAI_OBJECT_TYPE_VLAN_MEMBER, sid(member), m_switchId, 3, attrs);
         }
 
         sai_object_id_t createVlan(
@@ -9109,6 +9120,24 @@ class SwitchVppBridgePortProtectionVpp : public SwitchVppTunnelNexthop
             return it == vppMock().l2Prot.end() ? nullptr : &it->second;
         }
 
+        // what VPP held for the port as ifname joined a bridge domain, or null
+        static const VppMock::L2Protection* vppEntryAtJoin(
+                const std::string& ifname)
+        {
+            SWSS_LOG_ENTER();
+
+            auto at = vppMock().l2ProtAtBridgeJoin.find(ifname);
+
+            if (at == vppMock().l2ProtAtBridgeJoin.end())
+            {
+                return nullptr;
+            }
+
+            auto it = at->second.find(PORT_SW_IF_INDEX);
+
+            return it == at->second.end() ? nullptr : &it->second;
+        }
+
         static bool tunnelUp(
                 const char *peer,
                 uint32_t vni = 1000)
@@ -9117,6 +9146,67 @@ class SwitchVppBridgePortProtectionVpp : public SwitchVppTunnelNexthop
 
             return vppMock().activeVxlanTunnels.count(
                     std::string("10.0.0.1|") + peer + "|" + std::to_string(vni)) != 0;
+        }
+
+        // VPP applies group B, through 10.0.0.3, on the port's new interface
+        // moved without replying, and neither the push of group A, through
+        // 10.0.0.2, put back nor the deletes reach VPP. Returns a VLAN routed
+        // in VRF B, its SVI made first, as a new RIF syncs every entry
+        sai_object_id_t losePushOnAnotherInterface(
+                uint32_t moved)
+        {
+            SWSS_LOG_ENTER();
+
+            auto groupA = createGroup();
+
+            addGroupMember(groupA, createProtectionNexthop("10.0.0.2"));
+
+            auto groupB = createGroup();
+
+            addGroupMember(groupB, createProtectionNexthop("10.0.0.3"));
+
+            auto vlan = createRoutedVlan(m_vrB, 300);
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS, setGroup(groupA));
+            EXPECT_EQ(SAI_STATUS_SUCCESS, setSwitchover());
+
+            vppMock().swIfIndexByName["bobm1"] = moved;
+            vppMock().l2ProtSetScript = { { -99, true }, { -99, false } };
+            vppMock().l2ProtDelResult = -99;
+
+            EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(groupB));
+            EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+            EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
+            EXPECT_TRUE(tunnelUp("10.0.0.3"));
+
+            return vlan;
+        }
+
+        // the port's entry left without members, and the push VPP may hold on
+        // the new interface with the tunnel of its member, until a sync puts
+        // VPP in step
+        void expectThePushElsewhereKept(
+                uint32_t moved)
+        {
+            SWSS_LOG_ENTER();
+
+            EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+            ASSERT_NE(nullptr, vppEntry());
+            EXPECT_TRUE(vppEntry()->members.empty());
+            ASSERT_NE(nullptr, vppEntry(moved));
+            ASSERT_EQ(1u, vppEntry(moved)->members.size());
+            EXPECT_EQ(memberTo("10.0.0.3"), vppEntry(moved)->members[0]);
+            EXPECT_TRUE(tunnelUp("10.0.0.3"));
+
+            vppMock().l2ProtDelResult = 0;
+
+            EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->resyncBridgePortProtections());
+            EXPECT_EQ(nullptr, vppEntry());
+            ASSERT_NE(nullptr, vppEntry(moved));
+            EXPECT_TRUE(vppEntry(moved)->members.empty());
+            EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+            EXPECT_FALSE(tunnelUp("10.0.0.2"));
+            EXPECT_FALSE(tunnelUp("10.0.0.3"));
         }
 
         static size_t tunnelAdds()
@@ -12684,6 +12774,10 @@ TEST_F(SwitchVppBridgePortProtectionVpp, VlanMembershipRepushesProtection)
     EXPECT_EQ(before.members, vppEntry()->members);
     EXPECT_EQ(before.srcMac, vppEntry()->srcMac);
 
+    // a VLAN in the members' VRF joins with them
+    ASSERT_NE(nullptr, vppEntryAtJoin("bobm1.200"));
+    EXPECT_EQ(before.members, vppEntryAtJoin("bobm1.200")->members);
+
     ASSERT_EQ(SAI_STATUS_SUCCESS, createVlanRif(m_vrB, 300));
     EXPECT_EQ(sets + 1, vppMock().l2ProtSetCalls);
 
@@ -12763,9 +12857,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, VlansInTwoVrfsLeaveTheProtectionWithout
 
 /*
  * A sync that fails as the port's VLANs come to be routed in two VRFs leaves
- * VPP without the members too: a forced one, after a VLAN member, pushes the
- * entry kept without them, and so does one after an SVI goes, which would
- * leave VPP's entry as it was otherwise.
+ * VPP without the members too: a forced one, after a VLAN member VPP refused
+ * to strip the entry for, pushes the entry kept without them, and so does
+ * one after an SVI goes, which would leave VPP's entry as it was otherwise.
  */
 TEST_F(SwitchVppBridgePortProtectionVpp, FailedSyncIntoTwoVrfsLeavesTheProtectionWithoutAMember)
 {
@@ -12790,8 +12884,9 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedSyncIntoTwoVrfsLeavesTheProtectio
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->get(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid(rifB), 1, &attr));
 
-    // VPP applies the entry without members, but its reply is lost
-    vppMock().l2ProtSetScript = { { -99, true }, { 0, true } };
+    // VPP refuses the entry without members ahead of the member, then applies
+    // the entry without members but its reply is lost
+    vppMock().l2ProtSetScript = { { -EIO, false }, { -99, true }, { 0, true } };
 
     auto memberB = addVlanMember(attr.value.oid, m_bp);
 
@@ -12799,7 +12894,6 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedSyncIntoTwoVrfsLeavesTheProtectio
     ASSERT_NE(nullptr, vppEntry());
     EXPECT_TRUE(vppEntry()->active);
     EXPECT_TRUE(vppEntry()->members.empty());
-    EXPECT_FALSE(tunnelUp("10.0.0.2", 1000));
 
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_VLAN_MEMBER, sid(memberB)));
     ASSERT_NE(nullptr, vppEntry());
@@ -12929,6 +13023,49 @@ TEST_F(SwitchVppBridgePortProtectionVpp, ALostPushIntoAnotherVrfLeavesTheVrfOfTh
 }
 
 /*
+ * After a lost push into another VRF, VPP may still hold the members of the
+ * old one, so a failure in the new VRF pushes the entry without them.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, FailureAfterALostPushIntoAnotherVrfStripsTheEntry)
+{
+    ASSERT_EQ(0, m_sw->vpp_add_ip_vrf(m_defaultVr, 0));
+    createEncapMapEntry(m_defaultVr, 3000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_defaultVr, 3000));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_VLAN_MEMBER, sid(m_member)));
+
+    auto vlan = createVlan(500);
+
+    addVlanMember(vlan, m_bp);
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setSwitchover());
+
+    // VPP neither applies the VRF A member nor replies, then refuses the
+    // entry without members
+    vppMock().l2ProtSetScript = { { -99, false }, { -EIO, false } };
+
+    createSvi(m_vrA, vlan);
+
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 3000), vppEntry()->members[0].first);
+
+    // a failure in VRF A, for want of the port's VPP interface
+    vppMock().missingInterfaces.insert("bobm1");
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->resyncBridgePortProtections());
+
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(vppEntry()->active);
+    EXPECT_TRUE(vppEntry()->members.empty());
+}
+
+/*
  * An entry out of step may leave VPP with members it doesn't list: after VPP
  * applies the member a late L3VNI mapping brings without replying, a sync
  * that fails as the port comes to be in two VRFs still pushes the entry kept,
@@ -13032,6 +13169,67 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedMoveToAnotherVrfLeavesTheProtecti
 }
 
 /*
+ * A lost push of members in the port's VRF to an entry in step without
+ * members leaves VPP those members or none, both in that VRF: a failure
+ * there keeps them.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, LostPushToAnEntryWithoutMembersKeepsItsVrf)
+{
+    ASSERT_EQ(0, m_sw->vpp_add_ip_vrf(m_defaultVr, 0));
+    createEncapMapEntry(m_defaultVr, 3000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_defaultVr, 3000));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_VLAN_MEMBER, sid(m_member)));
+
+    auto vlan = createVlan(500);
+
+    addVlanMember(vlan, m_bp);
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setSwitchover());
+
+    // the move to VRF A fails for its tunnel, leaving no member
+    vppMock().vxlanTunnelAddFailures = 1;
+
+    createSvi(m_vrA, vlan);
+
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_TRUE(vppEntry()->members.empty());
+    ASSERT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+
+    // VPP applies the member in VRF A without replying
+    vppMock().l2ProtSetScript = { { -99, true } };
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->resyncBridgePortProtections());
+
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 1000), vppEntry()->members[0].first);
+    EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
+
+    // a failure in VRF A, for want of the port's VPP interface, pushes nothing
+    auto sets = vppMock().l2ProtSetCalls;
+
+    vppMock().missingInterfaces.insert("bobm1");
+
+    EXPECT_EQ(SAI_STATUS_FAILURE, m_sw->resyncBridgePortProtections());
+
+    EXPECT_EQ(sets, vppMock().l2ProtSetCalls);
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_TRUE(tunnelUp("10.0.0.2", 1000));
+
+    vppMock().missingInterfaces.clear();
+
+    EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->resyncBridgePortProtections());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 1000), vppEntry()->members[0].first);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+}
+
+/*
  * A VLAN of the port with no SVI counts as in the default VRF, as a port with
  * none is: beside a VLAN routed in another VRF, it leaves the entry without a
  * member until it gets an SVI in that VRF, and beside VLANs routed in the
@@ -13089,6 +13287,142 @@ TEST_F(SwitchVppBridgePortProtectionVpp, AVlanWithoutAnSviCountsAsInTheDefaultVr
     ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid(svi)));
     ASSERT_EQ(1u, vppEntry()->members.size());
     EXPECT_EQ(tunnelIndex("10.0.0.2", 3000), vppEntry()->members[0].first);
+}
+
+/*
+ * VPP's node covers a VLAN sub-interface with its parent's entry as it is
+ * created, ahead of the sync after the member, so a VLAN of another VRF, or
+ * one with no SVI beside a routed one, joins its bridge domain with the
+ * entry already without the members: its frames never leave over the other
+ * VRF's L3VNI, even for a moment.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, AVlanOfAnotherVrfJoinsAnEntryWithoutMembers)
+{
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setSwitchover());
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+
+    auto memberB = addVlanMember(createRoutedVlan(m_vrB, 300), m_bp);
+
+    ASSERT_NE(nullptr, vppEntryAtJoin("bobm1.300"));
+    EXPECT_TRUE(vppEntryAtJoin("bobm1.300")->active);
+    EXPECT_TRUE(vppEntryAtJoin("bobm1.300")->members.empty());
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(vppEntry()->members.empty());
+    EXPECT_FALSE(tunnelUp("10.0.0.2", 1000));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_VLAN_MEMBER, sid(memberB)));
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 1000), vppEntry()->members[0].first);
+
+    addVlanMember(createVlan(500), m_bp);
+
+    ASSERT_NE(nullptr, vppEntryAtJoin("bobm1.500"));
+    EXPECT_TRUE(vppEntryAtJoin("bobm1.500")->members.empty());
+    EXPECT_TRUE(vppEntry()->members.empty());
+    EXPECT_FALSE(tunnelUp("10.0.0.2", 1000));
+}
+
+/*
+ * An entry out of step may leave VPP with members it doesn't list, so one
+ * with none listed is pushed without them too before a VLAN of another VRF
+ * joins.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, AVlanOfAnotherVrfJoinsWithoutMembersVppMayHold)
+{
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sid(m_decapEntry)));
+
+    // its SVI first, as a new RIF syncs every entry
+    auto vlanB = createRoutedVlan(m_vrB, 300);
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setSwitchover());
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_TRUE(vppEntry()->members.empty());
+
+    // VPP applies the member the mapping brings, but its reply is lost
+    vppMock().l2ProtSetScript = { { -99, true } };
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrA, 1000, &m_decapEntry));
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    ASSERT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
+
+    addVlanMember(vlanB, m_bp);
+
+    ASSERT_NE(nullptr, vppEntryAtJoin("bobm1.300"));
+    EXPECT_TRUE(vppEntryAtJoin("bobm1.300")->active);
+    EXPECT_TRUE(vppEntryAtJoin("bobm1.300")->members.empty());
+    EXPECT_TRUE(vppEntry()->members.empty());
+    EXPECT_FALSE(tunnelUp("10.0.0.2", 1000));
+}
+
+/*
+ * A VLAN member VPP fails to take leaves the port's VLANs as they were, so
+ * the members stripped ahead of it come back. If VPP refused to strip them,
+ * they stay listed with the entry out of step, so a forced sync that fails
+ * later in their VRF pushes them again.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, FailedVlanMemberOfAnotherVrfKeepsTheMembers)
+{
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_vrB, 2000));
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(group));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setSwitchover());
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+
+    // their SVIs first, as a new RIF syncs every entry
+    auto vlanB = createRoutedVlan(m_vrB, 300);
+    auto vlanA = createRoutedVlan(m_vrA, 400);
+    sai_object_id_t member;
+
+    vppMock().bridgeJoinRepliesLost.insert("bobm1.300");
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, createTaggedVlanMember(vlanB, m_bp, member));
+
+    ASSERT_NE(nullptr, vppEntryAtJoin("bobm1.300"));
+    EXPECT_TRUE(vppEntryAtJoin("bobm1.300")->members.empty());
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(vppEntry()->active);
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 1000), vppEntry()->members[0].first);
+    EXPECT_TRUE(tunnelUp("10.0.0.2", 1000));
+
+    // VPP refuses the entry without members, and then the members again
+    vppMock().l2ProtSetScript = { { -EIO, false }, { -EIO, false } };
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, createTaggedVlanMember(vlanB, m_bp, member));
+
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_TRUE(tunnelUp("10.0.0.2", 1000));
+
+    // a forced sync VPP refuses pushes the members kept again
+    vppMock().bridgeJoinRepliesLost.clear();
+    vppMock().l2ProtSetScript = { { -EIO, false } };
+    vppMock().l2Prot.clear();
+
+    addVlanMember(vlanA, m_bp);
+
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 1000), vppEntry()->members[0].first);
 }
 
 /*
@@ -13931,6 +14265,100 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedGroupReplacementPushesTheOldGroup
 }
 
 /*
+ * A failed set that pushes the entry kept without members, its VRF being
+ * unknown, still syncs the group put back: VPP gets that group's member in
+ * the port's VRF again, rather than none.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, FailedGroupReplacementSyncsTheEntryItStripped)
+{
+    ASSERT_EQ(0, m_sw->vpp_add_ip_vrf(m_defaultVr, 0));
+    createEncapMapEntry(m_defaultVr, 3000);
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapMapEntry(m_defaultVr, 3000));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_VLAN_MEMBER, sid(m_member)));
+
+    auto vlan = createVlan(500);
+    auto svi = createSvi(m_vrA, vlan);
+
+    addVlanMember(vlan, m_bp);
+
+    auto groupA = createGroup();
+
+    addGroupMember(groupA, createProtectionNexthop("10.0.0.2"));
+
+    auto groupB = createGroup();
+
+    addGroupMember(groupB, createProtectionNexthop("10.0.0.3"));
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setGroup(groupA));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, setSwitchover());
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 1000), vppEntry()->members[0].first);
+
+    // the SVI goes, taking the port into the default VRF; VPP refuses the
+    // member there and the entry without members
+    vppMock().l2ProtSetScript = { { -EIO, false }, { -EIO, false } };
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_ROUTER_INTERFACE, sid(svi)));
+
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    ASSERT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 1000), vppEntry()->members[0].first);
+    EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
+
+    // group B fails ahead of its push, which takes the members of the entry kept
+    vppMock().vxlanTunnelAddFailures = 1;
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(groupB));
+
+    EXPECT_EQ(0u, vppMock().vxlanTunnelAddFailures);
+    ASSERT_NE(nullptr, vppEntry());
+    EXPECT_TRUE(vppEntry()->active);
+    ASSERT_EQ(1u, vppEntry()->members.size());
+    EXPECT_EQ(tunnelIndex("10.0.0.2", 3000), vppEntry()->members[0].first);
+    EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
+    EXPECT_FALSE(tunnelUp("10.0.0.2", 1000));
+    EXPECT_FALSE(tunnelUp("10.0.0.3", 3000));
+}
+
+/*
+ * A failed set that pushes the placeholder a lost first push left still syncs
+ * what it put back: with no group, the entry VPP holds goes.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, FailedRetryDeletesThePlaceholderItPushed)
+{
+    // the port in two VRFs, so any entry is without members
+    addVlanMember(createRoutedVlan(m_vrB, 300), m_bp);
+
+    auto group = createGroup();
+
+    addGroupMember(group, createProtectionNexthop("10.0.0.2"));
+
+    // VPP applies the first push without replying, and refuses the delete
+    // as the group goes back to none
+    vppMock().l2ProtSetScript = { { -99, true } };
+    vppMock().l2ProtDelResult = -EIO;
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
+
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    EXPECT_NE(nullptr, vppEntry());
+    ASSERT_EQ(1u, m_sw->m_bp_protection.count(m_bp));
+    EXPECT_FALSE(m_sw->m_bp_protection.at(m_bp).synced);
+
+    // VPP refuses the retry, then takes the placeholder
+    vppMock().l2ProtDelResult = 0;
+    vppMock().l2ProtSetScript = { { -EIO, false } };
+
+    EXPECT_NE(SAI_STATUS_SUCCESS, setGroup(group));
+
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
+    EXPECT_EQ(nullptr, vppEntry());
+    EXPECT_EQ(0u, m_sw->m_bp_protection.count(m_bp));
+}
+
+/*
  * A failed push to the port's new VPP interface is deleted there again, as
  * VPP may have applied it. While that delete fails, its tunnels stay, until
  * a sync puts VPP in step.
@@ -13951,10 +14379,13 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedMoveToAnotherInterfaceDeletesTheP
     const auto before = vppEntry()->members;
     const uint32_t moved = PORT_SW_IF_INDEX + 100;
 
+    // VPP applies group B on the new interface without replying, and refuses
+    // group A put back there
     vppMock().swIfIndexByName["bobm1"] = moved;
-    vppMock().l2ProtSetScript = { { -99, true } };
+    vppMock().l2ProtSetScript = { { -99, true }, { -EIO, false } };
 
     EXPECT_EQ(SAI_STATUS_FAILURE, setGroup(groupB));
+    EXPECT_TRUE(vppMock().l2ProtSetScript.empty());
     EXPECT_EQ(nullptr, vppEntry(moved));
     ASSERT_NE(nullptr, vppEntry());
     EXPECT_EQ(before, vppEntry()->members);
@@ -13983,6 +14414,45 @@ TEST_F(SwitchVppBridgePortProtectionVpp, FailedMoveToAnotherInterfaceDeletesTheP
     EXPECT_TRUE(m_sw->m_bp_protection.at(m_bp).synced);
     EXPECT_TRUE(tunnelUp("10.0.0.2"));
     EXPECT_FALSE(tunnelUp("10.0.0.3"));
+}
+
+/*
+ * Pushing an entry out of step without members ahead of a VLAN of another VRF
+ * leaves an entry VPP may hold on the port's new interface as it is, so the
+ * tunnels of that entry stay until a sync puts VPP in step.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, StripAheadOfAVlanKeepsTheTunnelsOfAPushElsewhere)
+{
+    const uint32_t moved = PORT_SW_IF_INDEX + 100;
+
+    auto vlan = losePushOnAnotherInterface(moved);
+
+    // VPP takes the entry kept without members, refuses the forced push on
+    // the new interface, and takes the entry kept again
+    vppMock().l2ProtSetScript = { { 0, true }, { -EIO, false }, { 0, true } };
+
+    addVlanMember(vlan, m_bp);
+
+    expectThePushElsewhereKept(moved);
+}
+
+/*
+ * So does a failed sync after a VLAN of another VRF joins that pushes the
+ * entry kept out of step without members.
+ */
+TEST_F(SwitchVppBridgePortProtectionVpp, FailedSyncStripKeepsTheTunnelsOfAPushElsewhere)
+{
+    const uint32_t moved = PORT_SW_IF_INDEX + 100;
+
+    auto vlan = losePushOnAnotherInterface(moved);
+
+    // VPP refuses the entry kept without members ahead of the VLAN, and the
+    // forced push on the new interface, then takes the entry kept so
+    vppMock().l2ProtSetScript = { { -EIO, false }, { -EIO, false }, { 0, true } };
+
+    addVlanMember(vlan, m_bp);
+
+    expectThePushElsewhereKept(moved);
 }
 
 /*

@@ -716,6 +716,7 @@ extern "C" int __wrap_set_sw_interface_l2_bridge(const char *name, uint32_t bd_i
     {
         vppMock().bridgePorts.insert(name);
         vppMock().bdMembers[bd_id].insert(name);
+        vppMock().l2ProtAtBridgeJoin[name ? name : ""] = vppMock().l2Prot;
     }
     else
     {
