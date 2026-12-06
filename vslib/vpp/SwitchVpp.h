@@ -2471,6 +2471,24 @@ namespace saivs
                 bool synced = true;
             };
 
+            // Push entry to VPP, logging a failure; VPP's result
+            int pushBridgePortProtection(
+                    _In_ const std::string& sid,
+                    _In_ const BridgePortProtection& entry);
+
+            /*
+             * Before the bridge port joins vlanId: VPP's node covers the new
+             * member as it joins, ahead of the sync after it, so when the VLAN
+             * is in another VRF than the members VPP may hold carry (an SVI's,
+             * else the default one), push the entry without them. If VPP
+             * refuses, the members stay listed and the entry out of step.
+             * Whether a push was tried, so a caller whose change then fails
+             * syncs again.
+             */
+            bool stripBridgePortProtectionForVlan(
+                    _In_ sai_object_id_t bridgePortId,
+                    _In_ sai_object_id_t vlanId);
+
             std::map<sai_object_id_t, BridgePortProtection> m_bp_protection;
 
             // tunnel references whose release failed, to retry

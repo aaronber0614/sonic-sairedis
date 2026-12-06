@@ -59,10 +59,11 @@ sai_status_t SwitchVpp::setBridgePort(
     {
         bridgePorts[sid] = saved;
 
-        // VPP may hold the path refused: push the one put back
+        // VPP may hold the path refused, or the entry kept pushed without its
+        // members: sync the one put back, which pushes nothing if unchanged
         auto entry = m_bp_protection.find(bridgePortId);
 
-        if (entry != m_bp_protection.end() && !entry->second.synced &&
+        if (entry != m_bp_protection.end() &&
                 syncBridgePortProtection(bridgePortId) != SAI_STATUS_SUCCESS)
         {
             SWSS_LOG_ERROR("bridge port %s: failed to push the protection path put back",
@@ -157,6 +158,118 @@ sai_object_id_t SwitchVpp::bridgePortProtectionVrf(
     return vr;
 }
 
+int SwitchVpp::pushBridgePortProtection(
+        _In_ const std::string& sid,
+        _In_ const BridgePortProtection& entry)
+{
+    SWSS_LOG_ENTER();
+
+    std::vector<vpp_l2_protection_member_t> members(entry.members.size());
+
+    for (size_t i = 0; i < entry.members.size(); i++)
+    {
+        members[i].tunnel_sw_if_index = entry.members[i].first;
+        memcpy(members[i].dst_mac, entry.members[i].second.data(), sizeof(members[i].dst_mac));
+    }
+
+    int rc = vpp_sonic_ext_l2_protection_set(entry.sw_if_index, entry.active, entry.src_mac.data(),
+            members.data(), static_cast<uint32_t>(members.size()));
+
+    if (rc != 0)
+    {
+        SWSS_LOG_ERROR("bridge port %s: VPP l2-protection set on sw_if_index %u failed: %d",
+                sid.c_str(), entry.sw_if_index, rc);
+    }
+
+    return rc;
+}
+
+bool SwitchVpp::stripBridgePortProtectionForVlan(
+        _In_ sai_object_id_t bridgePortId,
+        _In_ sai_object_id_t vlanId)
+{
+    SWSS_LOG_ENTER();
+
+    auto cur = m_bp_protection.find(bridgePortId);
+
+    // VPP holds no member of it
+    if (cur == m_bp_protection.end() || (cur->second.members.empty() && cur->second.synced))
+    {
+        return false;
+    }
+
+    // the VLAN's VRF: its SVI's, else the default virtual router
+    sai_object_id_t vr = SAI_NULL_OBJECT_ID;
+    bool several = false;
+
+    for (const auto& rif: m_objectHash.at(SAI_OBJECT_TYPE_ROUTER_INTERFACE))
+    {
+        auto type = stored_attr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif.first, SAI_ROUTER_INTERFACE_ATTR_TYPE);
+        auto rif_vlan = stored_attr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif.first, SAI_ROUTER_INTERFACE_ATTR_VLAN_ID);
+        auto rif_vr = stored_attr(SAI_OBJECT_TYPE_ROUTER_INTERFACE, rif.first, SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID);
+
+        if (type == nullptr || type->value.s32 != SAI_ROUTER_INTERFACE_TYPE_VLAN ||
+                rif_vlan == nullptr || rif_vlan->value.oid != vlanId ||
+                rif_vr == nullptr || rif_vr->value.oid == SAI_NULL_OBJECT_ID)
+        {
+            continue;
+        }
+
+        several = several || (vr != SAI_NULL_OBJECT_ID && vr != rif_vr->value.oid);
+        vr = rif_vr->value.oid;
+    }
+
+    if (vr == SAI_NULL_OBJECT_ID)
+    {
+        sai_attribute_t attr;
+        attr.id = SAI_SWITCH_ATTR_DEFAULT_VIRTUAL_ROUTER_ID;
+
+        // unknown on failure, so the members go
+        if (get(SAI_OBJECT_TYPE_SWITCH, m_switch_id, 1, &attr) == SAI_STATUS_SUCCESS)
+        {
+            vr = attr.value.oid;
+        }
+    }
+
+    if (!several && vr != SAI_NULL_OBJECT_ID && vr == cur->second.vr)
+    {
+        return false;
+    }
+
+    auto sid = sai_serialize_object_id(bridgePortId);
+
+    bool wasSynced = cur->second.synced;
+
+    decltype(cur->second.members) stripped;
+
+    stripped.swap(cur->second.members);
+
+    if (pushBridgePortProtection(sid, cur->second) != 0)
+    {
+        // VPP may still hold them
+        cur->second.members.swap(stripped);
+        cur->second.synced = false;
+
+        return true;
+    }
+
+    SWSS_LOG_NOTICE("bridge port %s: protection on sw_if_index %u without members ahead of a VLAN of another VRF",
+            sid.c_str(), cur->second.sw_if_index);
+
+    cur->second.synced = true;
+
+    // as for a strip after a failed sync: an entry out of step may have left
+    // VPP using these tunnels elsewhere
+    if (wasSynced)
+    {
+        releaseBridgePortProtectionTunnels(cur->second.held);
+
+        cur->second.held.clear();
+    }
+
+    return true;
+}
+
 sai_status_t SwitchVpp::syncBridgePortProtection(
         _In_ sai_object_id_t bridgePortId,
         _In_ bool force)
@@ -219,27 +332,10 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
 
     next.vr = vr;
 
-    auto push = [&sid](const BridgePortProtection& entry) {
+    auto push = [this, &sid](const BridgePortProtection& entry) {
         SWSS_LOG_ENTER();
 
-        std::vector<vpp_l2_protection_member_t> members(entry.members.size());
-
-        for (size_t i = 0; i < entry.members.size(); i++)
-        {
-            members[i].tunnel_sw_if_index = entry.members[i].first;
-            memcpy(members[i].dst_mac, entry.members[i].second.data(), sizeof(members[i].dst_mac));
-        }
-
-        int rc = vpp_sonic_ext_l2_protection_set(entry.sw_if_index, entry.active, entry.src_mac.data(),
-                members.data(), static_cast<uint32_t>(members.size()));
-
-        if (rc != 0)
-        {
-            SWSS_LOG_ERROR("bridge port %s: VPP l2-protection set on sw_if_index %u failed: %d",
-                    sid.c_str(), entry.sw_if_index, rc);
-        }
-
-        return rc;
+        return pushBridgePortProtection(sid, entry);
     };
 
     // VPP can apply a set it reports as failed, such as one whose reply
@@ -321,7 +417,9 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
 
                 if (!next.members.empty() && next.vr != cur->second.vr)
                 {
-                    cur->second.vr = SAI_NULL_OBJECT_ID;
+                    // an entry in step without members leaves VPP only next's
+                    cur->second.vr = (wasSynced && cur->second.members.empty())
+                        ? next.vr : SAI_NULL_OBJECT_ID;
                 }
 
                 cur->second.held.insert(cur->second.held.end(), next.held.begin(), next.held.end());
