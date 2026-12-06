@@ -1754,6 +1754,7 @@ TunnelManager::release_protection_vxlan_tunnel(
         return SAI_STATUS_SUCCESS;
     }
 
+    const auto decap_vrf = shared.tunnel_data.ip_vrf;
     if (last_decap) {
         shared.tunnel_data.bd_id = 0;
         shared.tunnel_data.ip_vrf = nullptr;
@@ -1765,6 +1766,33 @@ TunnelManager::release_protection_vxlan_tunnel(
         // as in release_shared_vxlan_encap
         install_nexthop_vxlan_decap_for_key(key);
         clear_shared_vxlan_decap_any(key);
+
+        // A tunnel VPP did not make again without decap_any, such as one it
+        // refused to delete, may have the source-independent decap entry,
+        // taken from a decap term of its VTEP, with nothing to decapsulate
+        // into. The decap comes back, the path keeps the tunnel, and the
+        // release is tried again, as when the tunnel itself fails to go.
+        auto kept_it = m_shared_encap_tunnels.find(key);
+        if (decap_vrf && kept_it != m_shared_encap_tunnels.end() &&
+            kept_it->second.req.decap_any && kept_it->second.decap_owners.empty() &&
+            kept_it->second.tunnel_data.sw_if_index != UINT32_MAX) {
+            SharedVxlanEncapTunnel& kept = kept_it->second;
+            TunnelVPPData decap_data = kept.tunnel_data;
+            decap_data.ip_vrf = decap_vrf;
+            // a failed create leaves no bridge domain ID, so the retry
+            // removes nothing before it tries again
+            const bool restored = create_vpp_vxlan_decap(decap_data) == SAI_STATUS_SUCCESS;
+            kept.tunnel_data = decap_data;
+            kept.decap_owners.insert(nexthop_oid);
+            kept.protection_owners.emplace(nexthop_oid, 1);
+            if (restored) {
+                refresh_l3_vni_router_mac(decap_vrf->m_obj_id);
+            } else {
+                SWSS_LOG_ERROR("Failed to restore decap of VXLAN tunnel sw_if %u VNI %u "
+                               "that kept decap_any", kept.tunnel_data.sw_if_index, kept.req.vni);
+            }
+            return SAI_STATUS_FAILURE;
+        }
     }
     return SAI_STATUS_SUCCESS;
 }

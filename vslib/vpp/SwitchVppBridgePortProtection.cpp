@@ -159,6 +159,7 @@ sai_object_id_t SwitchVpp::bridgePortProtectionVrf(
 }
 
 int SwitchVpp::pushBridgePortProtection(
+        _In_ sai_object_id_t bridgePortId,
         _In_ const std::string& sid,
         _In_ const BridgePortProtection& entry)
 {
@@ -172,6 +173,9 @@ int SwitchVpp::pushBridgePortProtection(
         memcpy(members[i].dst_mac, entry.members[i].second.data(), sizeof(members[i].dst_mac));
     }
 
+    // even a set that fails can be applied
+    m_bp_protection_writer[entry.sw_if_index] = bridgePortId;
+
     int rc = vpp_sonic_ext_l2_protection_set(entry.sw_if_index, entry.active, entry.src_mac.data(),
             members.data(), static_cast<uint32_t>(members.size()));
 
@@ -182,6 +186,18 @@ int SwitchVpp::pushBridgePortProtection(
     }
 
     return rc;
+}
+
+void SwitchVpp::bridgePortProtectionDeleted(
+        _In_ uint32_t sw_if_index,
+        _In_ int rc)
+{
+    SWSS_LOG_ENTER();
+
+    if (rc == 0 || rc == VPP_L2_PROTECTION_NO_SUCH_ENTRY || rc == -ENOTSUP)
+    {
+        m_bp_protection_writer.erase(sw_if_index);
+    }
 }
 
 sai_status_t SwitchVpp::stripBridgePortProtectionForVlan(
@@ -251,7 +267,7 @@ sai_status_t SwitchVpp::stripBridgePortProtectionForVlan(
 
     tried = true;
 
-    if (pushBridgePortProtection(sid, cur->second) != 0)
+    if (pushBridgePortProtection(bridgePortId, sid, cur->second) != 0)
     {
         // VPP may still hold them, and would carry the VLAN's frames into
         // their VRF
@@ -344,10 +360,10 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
 
     next.vr = vr;
 
-    auto push = [this, &sid](const BridgePortProtection& entry) {
+    auto push = [this, bridgePortId, &sid](const BridgePortProtection& entry) {
         SWSS_LOG_ENTER();
 
-        return pushBridgePortProtection(sid, entry);
+        return pushBridgePortProtection(bridgePortId, sid, entry);
     };
 
     // VPP can apply a set it reports as failed, such as one whose reply
@@ -417,6 +433,8 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
             {
                 // on an interface the entry kept doesn't use, so delete it
                 int rc = vpp_sonic_ext_l2_protection_del(next.sw_if_index);
+
+                bridgePortProtectionDeleted(next.sw_if_index, rc);
 
                 vppMayHoldNext = rc != 0 && rc != VPP_L2_PROTECTION_NO_SUCH_ENTRY;
 
@@ -614,6 +632,8 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
         {
             int rc = vpp_sonic_ext_l2_protection_del(cur->second.sw_if_index);
 
+            bridgePortProtectionDeleted(cur->second.sw_if_index, rc);
+
             if (rc != 0 && rc != VPP_L2_PROTECTION_NO_SUCH_ENTRY)
             {
                 SWSS_LOG_ERROR("bridge port %s: failed to delete protection from old sw_if_index %u: %d",
@@ -642,10 +662,34 @@ sai_status_t SwitchVpp::removeBridgePortProtection(
         return SAI_STATUS_SUCCESS;
     }
 
-    int rc = vpp_sonic_ext_l2_protection_del(it->second.sw_if_index);
+    // VPP's entry is another bridge port's when that one pushed last to the
+    // interface and VPP took it, as after a failed create left this entry
+    bool replaced = false;
 
+    auto writer = m_bp_protection_writer.find(it->second.sw_if_index);
+
+    if (writer != m_bp_protection_writer.end() && writer->second != bridgePortId)
+    {
+        auto other = m_bp_protection.find(writer->second);
+
+        replaced = other != m_bp_protection.end() && other->second.synced &&
+            other->second.sw_if_index == it->second.sw_if_index;
+    }
+
+    int rc = replaced ? 0 : vpp_sonic_ext_l2_protection_del(it->second.sw_if_index);
+
+    if (!replaced)
+    {
+        bridgePortProtectionDeleted(it->second.sw_if_index, rc);
+    }
+
+    if (replaced)
+    {
+        SWSS_LOG_NOTICE("bridge port %s: VPP's l2-protection entry on sw_if_index %u is another bridge port's",
+                sai_serialize_object_id(bridgePortId).c_str(), it->second.sw_if_index);
+    }
     // VPP has no entry, as after a push it failed, or has no node to hold one
-    if (rc == VPP_L2_PROTECTION_NO_SUCH_ENTRY || rc == -ENOTSUP)
+    else if (rc == VPP_L2_PROTECTION_NO_SUCH_ENTRY || rc == -ENOTSUP)
     {
         SWSS_LOG_NOTICE("bridge port %s: VPP has no l2-protection entry on sw_if_index %u: %d",
                 sai_serialize_object_id(bridgePortId).c_str(), it->second.sw_if_index, rc);
@@ -664,6 +708,11 @@ sai_status_t SwitchVpp::removeBridgePortProtection(
     releaseBridgePortProtectionTunnels(it->second.held);
 
     m_bp_protection.erase(it);
+
+    for (auto w = m_bp_protection_writer.begin(); w != m_bp_protection_writer.end();)
+    {
+        w = w->second == bridgePortId ? m_bp_protection_writer.erase(w) : std::next(w);
+    }
 
     SWSS_LOG_NOTICE("bridge port %s: protection removed",
             sai_serialize_object_id(bridgePortId).c_str());

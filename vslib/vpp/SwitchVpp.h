@@ -2475,8 +2475,14 @@ namespace saivs
 
             // Push entry to VPP, logging a failure; VPP's result
             int pushBridgePortProtection(
+                    _In_ sai_object_id_t bridgePortId,
                     _In_ const std::string& sid,
                     _In_ const BridgePortProtection& entry);
+
+            // A delete of sw_if_index's entry returned rc
+            void bridgePortProtectionDeleted(
+                    _In_ uint32_t sw_if_index,
+                    _In_ int rc);
 
             /*
              * Before the bridge port joins vlanId: VPP's node covers the new
@@ -2497,6 +2503,10 @@ namespace saivs
                     _Out_ bool& tried);
 
             std::map<sai_object_id_t, BridgePortProtection> m_bp_protection;
+
+            // The bridge port whose push last reached each VPP interface,
+            // until a delete there succeeds
+            std::map<uint32_t, sai_object_id_t> m_bp_protection_writer;
 
             // tunnel references whose release failed, to retry
             std::vector<std::pair<sai_object_id_t, TunnelManager::L2TunnelKey>> m_bp_protection_unreleased;
