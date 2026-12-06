@@ -173,11 +173,18 @@ int SwitchVpp::pushBridgePortProtection(
         memcpy(members[i].dst_mac, entry.members[i].second.data(), sizeof(members[i].dst_mac));
     }
 
-    // even a set that fails can be applied
-    m_bp_protection_writer[entry.sw_if_index] = bridgePortId;
-
     int rc = vpp_sonic_ext_l2_protection_set(entry.sw_if_index, entry.active, entry.src_mac.data(),
             members.data(), static_cast<uint32_t>(members.size()));
+
+    // a set VPP takes replaces the entry; one that fails may be applied
+    auto& holders = m_bp_protection_holders[entry.sw_if_index];
+
+    if (rc == 0)
+    {
+        holders.clear();
+    }
+
+    holders.insert(bridgePortId);
 
     if (rc != 0)
     {
@@ -196,7 +203,62 @@ void SwitchVpp::bridgePortProtectionDeleted(
 
     if (rc == 0 || rc == VPP_L2_PROTECTION_NO_SUCH_ENTRY || rc == -ENOTSUP)
     {
-        m_bp_protection_writer.erase(sw_if_index);
+        m_bp_protection_holders.erase(sw_if_index);
+    }
+}
+
+bool SwitchVpp::bridgePortProtectionMayBeHeld(
+        _In_ uint32_t sw_if_index,
+        _In_ sai_object_id_t bridgePortId) const
+{
+    SWSS_LOG_ENTER();
+
+    auto holders = m_bp_protection_holders.find(sw_if_index);
+
+    return holders == m_bp_protection_holders.end() || holders->second.count(bridgePortId) != 0;
+}
+
+void SwitchVpp::retryBridgePortProtectionCleanup()
+{
+    SWSS_LOG_ENTER();
+
+    if (m_bp_protection.empty() && m_bp_protection_unreleased.empty())
+    {
+        return;
+    }
+
+    auto bridgePorts = m_objectHash.find(SAI_OBJECT_TYPE_BRIDGE_PORT);
+
+    std::vector<sai_object_id_t> gone;
+
+    for (const auto& kv: m_bp_protection)
+    {
+        if (bridgePorts == m_objectHash.end() ||
+                bridgePorts->second.find(sai_serialize_object_id(kv.first)) == bridgePorts->second.end())
+        {
+            gone.push_back(kv.first);
+        }
+    }
+
+    // a removal that gets to the tunnels retries the failed releases too
+    bool released = false;
+
+    for (auto bp: gone)
+    {
+        if (removeBridgePortProtection(bp) == SAI_STATUS_SUCCESS)
+        {
+            released = true;
+        }
+        else
+        {
+            SWSS_LOG_ERROR("bridge port %s is gone; its protection entry is kept to remove later",
+                    sai_serialize_object_id(bp).c_str());
+        }
+    }
+
+    if (!released && !m_bp_protection_unreleased.empty())
+    {
+        releaseBridgePortProtectionTunnels({});
     }
 }
 
@@ -628,7 +690,8 @@ sai_status_t SwitchVpp::syncBridgePortProtection(
 
     if (cur != m_bp_protection.end())
     {
-        if (cur->second.sw_if_index != next.sw_if_index)
+        if (cur->second.sw_if_index != next.sw_if_index &&
+                bridgePortProtectionMayBeHeld(cur->second.sw_if_index, bridgePortId))
         {
             int rc = vpp_sonic_ext_l2_protection_del(cur->second.sw_if_index);
 
@@ -662,18 +725,69 @@ sai_status_t SwitchVpp::removeBridgePortProtection(
         return SAI_STATUS_SUCCESS;
     }
 
-    // VPP's entry is another bridge port's when that one pushed last to the
-    // interface and VPP took it, as after a failed create left this entry
-    bool replaced = false;
+    // VPP can't hold this entry when another bridge port's push replaced
+    // it, as after a failed create left it: the entry VPP holds is theirs
+    bool replaced = !bridgePortProtectionMayBeHeld(it->second.sw_if_index, bridgePortId);
 
-    auto writer = m_bp_protection_writer.find(it->second.sw_if_index);
-
-    if (writer != m_bp_protection_writer.end() && writer->second != bridgePortId)
+    // A delete would leave another bridge port protected on the interface
+    // without its entry, with nothing to push it again, so sync that one
+    // instead: its push replaces VPP's entry. The sync builds its entry again
+    // from SAI, as the one recorded may be out of step, and pushes one in
+    // step again. If VPP may still hold this entry after it, this entry
+    // stays for the next try, unless VPP has no node to hold one.
+    if (!replaced)
     {
-        auto other = m_bp_protection.find(writer->second);
+        uint32_t sw_if_index = it->second.sw_if_index;
+        auto bridgePorts = m_objectHash.find(SAI_OBJECT_TYPE_BRIDGE_PORT);
+        sai_object_id_t other = SAI_NULL_OBJECT_ID;
 
-        replaced = other != m_bp_protection.end() && other->second.synced &&
-            other->second.sw_if_index == it->second.sw_if_index;
+        for (const auto& kv: m_bp_protection)
+        {
+            if (kv.first == bridgePortId || kv.second.sw_if_index != sw_if_index ||
+                    bridgePorts == m_objectHash.end())
+            {
+                continue;
+            }
+
+            auto osid = sai_serialize_object_id(kv.first);
+
+            if (bridgePorts->second.find(osid) == bridgePorts->second.end())
+            {
+                continue;
+            }
+
+            auto group = stored_attr(SAI_OBJECT_TYPE_BRIDGE_PORT, osid,
+                    SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID);
+
+            if (group != nullptr && group->value.oid != SAI_NULL_OBJECT_ID)
+            {
+                other = kv.first;
+                break;
+            }
+        }
+
+        if (other != SAI_NULL_OBJECT_ID)
+        {
+            // neither removes an entry, so it stays valid
+            sai_status_t status = syncBridgePortProtection(other, m_bp_protection.at(other).synced);
+
+            replaced = !bridgePortProtectionMayBeHeld(sw_if_index, bridgePortId);
+
+            auto o = m_bp_protection.find(other);
+
+            if (!replaced && status != SAI_STATUS_NOT_SUPPORTED &&
+                    o != m_bp_protection.end() && o->second.sw_if_index == sw_if_index)
+            {
+                SWSS_LOG_ERROR("bridge port %s: kept, as the sync of bridge port %s on sw_if_index %u in its place failed: %s",
+                        sai_serialize_object_id(bridgePortId).c_str(),
+                        sai_serialize_object_id(other).c_str(), sw_if_index,
+                        sai_serialize_status(status).c_str());
+
+                it->second.synced = false;
+
+                return SAI_STATUS_FAILURE;
+            }
+        }
     }
 
     int rc = replaced ? 0 : vpp_sonic_ext_l2_protection_del(it->second.sw_if_index);
@@ -709,9 +823,11 @@ sai_status_t SwitchVpp::removeBridgePortProtection(
 
     m_bp_protection.erase(it);
 
-    for (auto w = m_bp_protection_writer.begin(); w != m_bp_protection_writer.end();)
+    for (auto h = m_bp_protection_holders.begin(); h != m_bp_protection_holders.end();)
     {
-        w = w->second == bridgePortId ? m_bp_protection_writer.erase(w) : std::next(w);
+        h->second.erase(bridgePortId);
+
+        h = h->second.empty() ? m_bp_protection_holders.erase(h) : std::next(h);
     }
 
     SWSS_LOG_NOTICE("bridge port %s: protection removed",

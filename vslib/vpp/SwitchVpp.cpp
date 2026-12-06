@@ -1621,6 +1621,10 @@ void SwitchVpp::serviceVxlanKeyRetry()
     {
         return;
     }
+
+    // first, as a release it retries can free a key
+    retryBridgePortProtectionCleanup();
+
     for (int pass = 0; m_tunnel_mgr.take_vxlan_key_retry(pass < 4); pass++)
     {
         m_tunnel_mgr.retry_vxlan_decaps();

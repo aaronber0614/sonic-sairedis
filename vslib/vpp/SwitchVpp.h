@@ -2044,9 +2044,10 @@ namespace saivs
             // only flags that a resync is due, and it runs under m_apimutex.
             void serviceDeferredOperStatusResync();
 
-            // After a request: when a VXLAN tunnel went while an add failed
-            // on its key, install again the decap terms, next hop decaps and
-            // bridge port protections that failed on one
+            // After a request: retry the protection cleanup a request left,
+            // then, when a VXLAN tunnel went while an add failed on its key,
+            // install again the decap terms, next hop decaps and bridge port
+            // protections that failed on one
             void serviceVxlanKeyRetry();
 
             void startVppEventsThread();
@@ -2446,6 +2447,20 @@ namespace saivs
             void releaseBridgePortProtectionTunnels(
                     _In_ const std::vector<std::pair<sai_object_id_t, TunnelManager::L2TunnelKey>>& held);
 
+            // Whether VPP's entry on the interface may be the bridge port's:
+            // not when another's push VPP took replaced it
+            bool bridgePortProtectionMayBeHeld(
+                    _In_ uint32_t sw_if_index,
+                    _In_ sai_object_id_t bridgePortId) const;
+
+            /*
+             * After a request, retry what failed cleanup left, so it doesn't
+             * wait for a protection change that may never come: the entries
+             * of bridge ports that are gone (a failed create's), and failed
+             * tunnel releases.
+             */
+            void retryBridgePortProtectionCleanup();
+
             struct BridgePortProtection
             {
                 sai_object_id_t nhg_oid = SAI_NULL_OBJECT_ID;
@@ -2504,9 +2519,10 @@ namespace saivs
 
             std::map<sai_object_id_t, BridgePortProtection> m_bp_protection;
 
-            // The bridge port whose push last reached each VPP interface,
-            // until a delete there succeeds
-            std::map<uint32_t, sai_object_id_t> m_bp_protection_writer;
+            // The bridge ports whose entry VPP may hold on each interface:
+            // the one whose push VPP last took and those pushed since without
+            // success, until a delete there succeeds
+            std::map<uint32_t, std::set<sai_object_id_t>> m_bp_protection_holders;
 
             // tunnel references whose release failed, to retry
             std::vector<std::pair<sai_object_id_t, TunnelManager::L2TunnelKey>> m_bp_protection_unreleased;
