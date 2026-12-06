@@ -23,6 +23,8 @@ static uint32_t late_context = VPP_INVALID_CTX_INDEX;
 static unsigned int classify_requests;
 static uint32_t classify_sent_context;
 static int classify_reply_lost;
+/* the IPv4 table of the last L2 classify tables request: ~0 unbinds */
+static uint32_t l2_tables_sent_ip4;
 
 /* the last sonic-ext feature query put on the wire, and whether its reply is lost */
 static unsigned int feature_requests;
@@ -193,6 +195,21 @@ int __wrap_vl_socket_client_read(int wait)
             reply.retval = htonl((uint32_t)reply_status);
             reply.new_table_index = htonl(table->is_add ? 42 : ~0u);
             vl_api_classify_add_del_table_reply_t_handler(&reply);
+        }
+    } else if (msg_id == (u16)(VL_API_CLASSIFY_SET_INTERFACE_L2_TABLES + classify_msg_id_base)) {
+        vl_api_classify_set_interface_l2_tables_t *tables = request_message;
+        vl_api_classify_set_interface_l2_tables_reply_t reply = {0};
+        ++classify_requests;
+        classify_sent_context = tables->context;
+        l2_tables_sent_ip4 = ntohl(tables->ip4_table_index);
+        if (!classify_reply_lost) {
+            /* the late reply to a bind that timed out: VPP did it */
+            reply.context = late_context;
+            vl_api_classify_set_interface_l2_tables_reply_t_handler(&reply);
+            assert(!vat_main.result_ready);
+            reply.context = tables->context;
+            reply.retval = htonl((uint32_t)reply_status);
+            vl_api_classify_set_interface_l2_tables_reply_t_handler(&reply);
         }
     } else if (msg_id == (u16)(VL_API_SONIC_EXT_FEATURE_GET + sonic_ext_msg_id_base)) {
         vl_api_sonic_ext_feature_get_t *get = request_message;
@@ -728,6 +745,56 @@ static int test_bridge_requests(void)
 }
 
 /*
+ * L2 classify table binds are tagged: the late success of a bind that timed
+ * out doesn't pass for the reply to the unbind that follows, which VPP
+ * refuses, so the table is not deleted while it may be bound.
+ */
+static int test_l2_table_requests(void)
+{
+    socket_client_main_t socket = {0};
+    socket.socket_enable = 1;
+    vat_main.socket_client_main = &socket;
+    vpp_client_init = 1;
+    classify_msg_id_base = 3000;
+
+    reply_status = 0;
+    unsigned int sent = classify_requests;
+    if (vpp_classify_set_interface_l2_tables_by_index(77, 5, 5, 5, false) != 0 ||
+        classify_requests != sent + 1 || l2_tables_sent_ip4 != 5 ||
+        classify_sent_context == VPP_INVALID_CTX_INDEX || get_index_ptr(classify_sent_context))
+        return 75;
+
+    /* VPP's reply to a bind is lost: the bind times out */
+    classify_reply_lost = 1;
+    if (vpp_classify_set_interface_l2_tables_by_index(77, 5, 5, 5, false) != -99 ||
+        classify_requests != sent + 2 || get_index_ptr(classify_sent_context))
+        return 76;
+    classify_reply_lost = 0;
+
+    /* its success comes while the unbind is pending: the unbind gets VPP's refusal */
+    late_context = classify_sent_context;
+    reply_status = -3;
+    if (vpp_classify_set_interface_l2_tables_by_index(77, ~0u, ~0u, ~0u, false) != -3 ||
+        classify_requests != sent + 3 || l2_tables_sent_ip4 != ~0u ||
+        classify_sent_context == late_context || get_index_ptr(classify_sent_context))
+        return 77;
+    late_context = VPP_INVALID_CTX_INDEX;
+
+    /* with no context slot free, nothing is sent */
+    uint32_t held = idx_map.index_map;
+    idx_map.index_map = ~0u;
+    if (vpp_classify_set_interface_l2_tables_by_index(77, ~0u, ~0u, ~0u, false) != -ENOMEM ||
+        classify_requests != sent + 3)
+        return 78;
+    idx_map.index_map = held;
+
+    reply_status = 0;
+    vec_free(socket.socket_tx_buffer);
+    vat_main.socket_client_main = NULL;
+    return 0;
+}
+
+/*
  * Every request whose reply handler completes it through
  * complete_tagged_reply() waits for its own reply: the late reply to an
  * untagged request that timed out, read first, ends none of their waits, and
@@ -795,6 +862,12 @@ static int test_foreign_replies(void)
     if (set_sw_interface_l2_bridge("bobm16", 10, true, VPP_API_PORT_TYPE_NORMAL) != -3 ||
         bridge_requests != sent + 1 || get_index_ptr(bridge_sent_context))
         return 69;
+
+    sent = classify_requests;
+    if (vpp_classify_set_interface_l2_tables("bobm16", 42, 42, 42, true) != -3 ||
+        classify_requests != sent + 1 || l2_tables_sent_ip4 != 42 ||
+        get_index_ptr(classify_sent_context))
+        return 79;
 
     reply_status = 0;
     if (vpp_sonic_ext_trim_global_set(false, 256, 0, 0, 0, 7) != 0 || setting_requests != 5 ||
@@ -1008,6 +1081,9 @@ int main(void)
     if (rc)
         return rc;
     rc = test_bridge_requests();
+    if (rc)
+        return rc;
+    rc = test_l2_table_requests();
     if (rc)
         return rc;
     return test_foreign_replies();

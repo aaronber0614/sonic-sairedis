@@ -308,6 +308,13 @@ struct VppMock
     std::set<std::string> vxlanTunnelAddReplyLostSrcs;
     // local addresses whose next tunnel output classify bind fails
     std::set<std::string> outputGuardBindFailSrcs;
+    // local addresses whose next tunnel output classify bind VPP applies,
+    // but whose reply is lost, returning outputGuardBindReplyLostRv
+    std::set<std::string> outputGuardBindReplyLostSrcs;
+    int outputGuardBindReplyLostRv = -99;
+    // local addresses whose next tunnel output classify unbind fails,
+    // changing nothing
+    std::set<std::string> outputGuardUnbindFailSrcs;
     int nbrAddDelResult = 0;
 
     /*

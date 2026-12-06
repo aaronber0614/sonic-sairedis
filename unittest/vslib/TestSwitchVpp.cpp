@@ -215,6 +215,14 @@ int __wrap_vpp_classify_table_delete(uint32_t table_index)
 {
     SWSS_LOG_ENTER();
 
+    // VPP would classify the interface's L2 output against the freed table
+    for (const auto& kv: vppMock().l2OutputTables)
+    {
+        for (uint32_t bound: kv.second)
+        {
+            EXPECT_NE(table_index, bound) << "table deleted while bound to sw_if_index " << kv.first;
+        }
+    }
     g_tables.erase(table_index);
     return 0;
 }
@@ -263,19 +271,28 @@ int __wrap_vpp_classify_set_interface_l2_tables_by_index(uint32_t sw_if_index, u
         ADD_FAILURE() << "no L2 input classify by index is expected";
         return -1;
     }
+    auto t = vppMock().vxlanTunnels.find(sw_if_index);
+    const std::string src = t != vppMock().vxlanTunnels.end() ? t->second.src : "";
+
     if (ip4_table_index == ~0u && ip6_table_index == ~0u && other_table_index == ~0u)
     {
+        if (vppMock().outputGuardUnbindFailSrcs.erase(src))
+        {
+            return -99;
+        }
         vppMock().l2OutputTables.erase(sw_if_index);
     }
     else
     {
-        auto t = vppMock().vxlanTunnels.find(sw_if_index);
-
-        if (t != vppMock().vxlanTunnels.end() && vppMock().outputGuardBindFailSrcs.erase(t->second.src))
+        if (vppMock().outputGuardBindFailSrcs.erase(src))
         {
             return -1;
         }
         vppMock().l2OutputTables[sw_if_index] = {ip4_table_index, ip6_table_index, other_table_index};
+        if (vppMock().outputGuardBindReplyLostSrcs.erase(src))
+        {
+            return vppMock().outputGuardBindReplyLostRv;
+        }
     }
     return 0;
 }
@@ -6976,6 +6993,164 @@ TEST_F(SwitchVppTunnelNexthop, RefusedIpv6TermTunnelDeleteAfterGuardFailureKeeps
     ASSERT_NE(~0u, term);
     EXPECT_NE(placeholder, vppMock().vxlanTunnels.at(term).dst);
     EXPECT_EQ(term, vppMock().vxlanDecapLookup(vtep, "2001:db8:9::9", 2000));
+}
+
+/*
+ * VPP applies a decap term's output guard bind, but its reply is lost. VPP
+ * keeps the L2 output classify of an interface it deletes outside a bridge
+ * domain, so the rollback unbinds the guard before the table and the tunnel
+ * go; the mock fails a table delete that comes first.
+ */
+TEST_F(SwitchVppTunnelNexthop, LostGuardBindReplyUnbindsBeforeTheTableGoes)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    // a reply that timed out, or a wait that ended without it
+    for (int lost : {-99, -EAGAIN})
+    {
+        SCOPED_TRACE(lost);
+        vppMock().outputGuardBindReplyLostSrcs.insert("10.0.0.1");
+        vppMock().outputGuardBindReplyLostRv = lost;
+
+        const size_t tables = g_tables.size();
+        sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+        uint32_t term;
+
+        ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapTerm(m_vrB, 2000, &entry, term));
+        ASSERT_TRUE(vppMock().outputGuardBindReplyLostSrcs.empty());
+        EXPECT_EQ(~0u, term);
+        EXPECT_TRUE(vppMock().l2OutputTables.empty());
+        EXPECT_EQ(tables, g_tables.size());
+
+        // the ID went back with the tunnel
+        ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+        ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapTerm(m_vrB, 2000, &entry, term));
+        ASSERT_NE(~0u, term);
+        EXPECT_EQ(1u, vppMock().l2OutputTables.count(term));
+        EXPECT_EQ(term, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 2000));
+        ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+        EXPECT_TRUE(vppMock().l2OutputTables.empty());
+    }
+}
+
+/*
+ * A guard bind VPP refuses changes nothing, so the rollback deletes the table
+ * and the tunnel without an unbind, which VPP could fail, keeping the tunnel.
+ * The VNI's source-independent entry goes back to the next hop's tunnel that
+ * held it.
+ */
+TEST_F(SwitchVppTunnelNexthop, RefusedGuardBindTakesTheTermTunnelWithoutAnUnbind)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    sai_object_id_t nh;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createNexthop(2000, nh, REMOTE_ROUTER_MAC));
+
+    const uint32_t nhTunnel = vxlanTunnelTo("10.0.0.2");
+
+    ASSERT_NE(~0u, nhTunnel);
+    ASSERT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 2000));
+
+    const size_t tables = g_tables.size();
+    sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+    uint32_t term;
+
+    vppMock().outputGuardBindFailSrcs.insert("10.0.0.1");
+    vppMock().outputGuardUnbindFailSrcs.insert("10.0.0.1");
+    vppMock().deletedVxlanTunnels.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapTerm(m_vrB, 2000, &entry, term));
+    ASSERT_TRUE(vppMock().outputGuardBindFailSrcs.empty());
+    // no unbind was asked for
+    EXPECT_EQ(1u, vppMock().outputGuardUnbindFailSrcs.size());
+    vppMock().outputGuardUnbindFailSrcs.clear();
+    EXPECT_EQ(~0u, term);
+    EXPECT_EQ(1u, vppMock().deletedVxlanTunnels.size());
+    EXPECT_EQ(tables, g_tables.size());
+    EXPECT_EQ(nhTunnel, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 2000));
+
+    // the ID went back with the tunnel
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapTerm(m_vrB, 2000, &entry, term));
+    ASSERT_NE(~0u, term);
+    EXPECT_EQ(1u, vppMock().l2OutputTables.count(term));
+    EXPECT_EQ(term, vppMock().vxlanDecapLookup("10.0.0.1", "10.0.0.9", 2000));
+}
+
+/*
+ * A decap term's tunnel whose output guard may still be bound stays, with
+ * its table: a later interface with its sw_if_index would keep the binding.
+ * Its ID names the tunnel's placeholder, so it is not used again.
+ */
+TEST_F(SwitchVppTunnelNexthop, TermTunnelWhoseGuardMayStayBoundIsKept)
+{
+    vppMock().modelVxlanTunnelKeys = true;
+
+    auto keptAfter = [&](std::function<void()> fail, std::function<void()> clear) {
+        sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+        uint32_t term;
+
+        fail();
+        vppMock().outputGuardUnbindFailSrcs.insert("10.0.0.1");
+        vppMock().deletedVxlanTunnels.clear();
+        EXPECT_EQ(SAI_STATUS_SUCCESS, createDecapTerm(m_vrB, 2000, &entry, term));
+        clear();
+        EXPECT_TRUE(vppMock().outputGuardUnbindFailSrcs.empty());
+        EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+        EXPECT_NE(~0u, term);
+        if (term != ~0u)
+        {
+            EXPECT_EQ(1u, vppMock().l2OutputTables.count(term));
+            if (vppMock().l2OutputTables.count(term))
+            {
+                EXPECT_EQ(1u, g_tables.count(vppMock().l2OutputTables.at(term)[0]));
+            }
+        }
+        EXPECT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+        return term;
+    };
+    std::set<std::string> placeholders;
+
+    // the bind's reply is lost
+    uint32_t kept = keptAfter(
+            [] { vppMock().outputGuardBindReplyLostSrcs.insert("10.0.0.1"); },
+            [] { EXPECT_TRUE(vppMock().outputGuardBindReplyLostSrcs.empty()); });
+
+    ASSERT_NE(~0u, kept);
+    placeholders.insert(vppMock().vxlanTunnels.at(kept).dst);
+
+    // the tunnel's bridge join fails
+    kept = keptAfter(
+            [] { vppMock().joinByIndexReplyLost = true; },
+            [] { vppMock().joinByIndexReplyLost = false; });
+
+    ASSERT_NE(~0u, kept);
+    EXPECT_TRUE(placeholders.insert(vppMock().vxlanTunnels.at(kept).dst).second);
+
+    sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+    uint32_t term;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapTerm(m_vrB, 2000, &entry, term));
+    ASSERT_NE(~0u, term);
+    EXPECT_TRUE(placeholders.insert(vppMock().vxlanTunnels.at(term).dst).second);
+
+    // the term is removed
+    const uint32_t guard = vppMock().l2OutputTables.at(term)[0];
+
+    vppMock().outputGuardUnbindFailSrcs.insert("10.0.0.1");
+    vppMock().deletedVxlanTunnels.clear();
+    ASSERT_EQ(SAI_STATUS_SUCCESS, m_sw->remove(SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY, sai_serialize_object_id(entry)));
+    EXPECT_TRUE(vppMock().outputGuardUnbindFailSrcs.empty());
+    EXPECT_TRUE(vppMock().deletedVxlanTunnels.empty());
+    EXPECT_EQ(1u, vppMock().vxlanTunnels.count(term));
+    EXPECT_EQ(1u, g_tables.count(guard));
+
+    uint32_t next;
+
+    ASSERT_EQ(SAI_STATUS_SUCCESS, createDecapTerm(m_vrB, 2000, &entry, next));
+    ASSERT_NE(~0u, next);
+    EXPECT_TRUE(placeholders.insert(vppMock().vxlanTunnels.at(next).dst).second);
+    EXPECT_EQ(0u, vppMock().refusedVxlanTunnelAdds);
 }
 
 /*
