@@ -1606,7 +1606,7 @@ static void
 vl_api_sw_interface_set_l2_bridge_reply_t_handler (vl_api_sw_interface_set_l2_bridge_reply_t *msg)
 {
     int retval = (int)ntohl((uint32_t)msg->retval);
-    set_reply_status(retval);
+    complete_tagged_reply(msg->context, retval);
 }
 static void
 vl_api_l2_interface_vlan_tag_rewrite_reply_t_handler (vl_api_l2_interface_vlan_tag_rewrite_reply_t *msg)
@@ -7225,6 +7225,7 @@ int set_sw_interface_l2_bridge_shg_by_index(uint32_t sw_if_index, uint32_t bridg
 {
     vat_main_t *vam = &vat_main;
     vl_api_sw_interface_set_l2_bridge_t *mp;
+    uint32_t context;
     int ret;
 
     VPP_LOCK();
@@ -7236,10 +7237,23 @@ int set_sw_interface_l2_bridge_shg_by_index(uint32_t sw_if_index, uint32_t bridg
       return -EINVAL;
     }
 
+    /*
+     * Tagged, so that the late reply to a request that timed out can't pass
+     * for this one's: a join VPP refused just after a leave whose reply was
+     * late would be taken as done, leaving the interface out of its bridge
+     * domain.
+     */
+    context = store_ptr(&ret);
+    if (context == VPP_INVALID_CTX_INDEX) {
+        VPP_UNLOCK();
+        return -ENOMEM;
+    }
+
     __plugin_msg_base = l2_msg_id_base;
 
     M (SW_INTERFACE_SET_L2_BRIDGE, mp);
 
+    mp->context = context;
     mp->rx_sw_if_index = htonl(sw_if_index);
     mp->bd_id = htonl (bridge_id);
     mp->shg = (u8) shg;
@@ -7248,7 +7262,8 @@ int set_sw_interface_l2_bridge_shg_by_index(uint32_t sw_if_index, uint32_t bridg
 
     S (mp);
 
-    WR (ret);
+    WR_TAGGED (ret, context);
+    ret = finish_tagged_request(context, ret);
 
     if (ret) { SAIVPP_ERROR("%s failed(%d) sw_if_index %u bd_id %u l2_mode %d shg %u", __func__, ret, sw_if_index, bridge_id, l2_mode, shg); }
     else { SAIVPP_INFO("%s sw_if_index %u bd_id %u l2_mode %d shg %u", __func__, sw_if_index, bridge_id, l2_mode, shg); }
