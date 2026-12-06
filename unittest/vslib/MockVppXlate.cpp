@@ -724,7 +724,7 @@ extern "C" int __wrap_set_sw_interface_l2_bridge(const char *name, uint32_t bd_i
         vppMock().bdMembers[bd_id].erase(name);
     }
     vppMock().calls.push_back({"set_sw_interface_l2_bridge", name ? name : "", bd_id, port_type, add});
-    if (add && name && vppMock().bridgeJoinRepliesLost.count(name))
+    if (name && (add ? vppMock().bridgeJoinRepliesLost : vppMock().bridgeLeaveRepliesLost).count(name))
     {
         return -99;
     }
