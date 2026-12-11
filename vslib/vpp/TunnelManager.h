@@ -367,6 +367,8 @@ namespace saivs
             uint32_t sw_if_index = 0;
             // inner destination MAC: the peer's router MAC
             std::array<uint8_t, 6> dst_mac = {};
+            // the VPP IP table of the VRF the tunnel carries
+            uint32_t table_id = 0;
         };
 
         /**
@@ -374,7 +376,7 @@ namespace saivs
          * protection next hop (TYPE BRIDGE_PORT, IP and TUNNEL_ID).
          *
          * The VNI is the L3VNI that the tunnel's VR->VNI encap map gives
-         * @p vr_oid, the VRF of the protected bridge port, and the tunnel
+         * @p vr_oid, a VRF of the protected bridge port, and the tunnel
          * decapsulates into that VRF. The tunnel is the one an EVPN route
          * next hop to the same peer and VNI uses, shared with it; protection
          * never changes the neighbor such a next hop set on it.

@@ -1178,7 +1178,6 @@ bool __wrap_vpp_sonic_ext_l2_protection_supported()
 }
 
 int __wrap_vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
-                                           const uint8_t src_mac[6],
                                            const vpp_l2_protection_member_t *members,
                                            uint32_t n_members)
 {
@@ -1204,14 +1203,16 @@ int __wrap_vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
     VppMock::L2Protection entry;
 
     entry.active = active;
-    std::copy(src_mac, src_mac + 6, entry.srcMac.begin());
 
     for (uint32_t i = 0; i < n_members; i++)
     {
-        std::array<uint8_t, 6> mac;
+        VppMock::L2ProtectionMember member;
 
-        std::copy(members[i].dst_mac, members[i].dst_mac + 6, mac.begin());
-        entry.members.emplace_back(members[i].tunnel_sw_if_index, mac);
+        member.tunnel = members[i].tunnel_sw_if_index;
+        std::copy(members[i].dst_mac, members[i].dst_mac + 6, member.dstMac.begin());
+        member.table = members[i].table_id;
+        std::copy(members[i].src_mac, members[i].src_mac + 6, member.srcMac.begin());
+        entry.members.push_back(member);
     }
 
     vppMock().l2Prot[sw_if_index] = entry;

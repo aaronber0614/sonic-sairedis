@@ -807,24 +807,28 @@ typedef enum {
      * SONiC-VPP L2 output protection (SAI bridge-port protection, software
      * mode). While active, IP frames the bridge would send out of sw_if_index
      * (a sup interface such as a bond) go instead over one member tunnel per
-     * flow, untagged, with inner SMAC src_mac and inner DMAC the member's
-     * dst_mac. set replaces the whole entry; del removes it, and returns
-     * VPP_L2_PROTECTION_NO_SUCH_ENTRY if there is none. Both return -ENOTSUP
-     * when VPP lacks the API or the sonic-ext l2-protection feature is
-     * disabled. A call that fails otherwise, such as one whose reply timed
-     * out, may have been applied all the same.
+     * flow, untagged. A frame takes the members whose table_id is the IP
+     * table of its bridge domain's BVI for its address family (table 0 with
+     * no BVI), and goes with that member's src_mac as inner SMAC and dst_mac
+     * as inner DMAC; with no member in that table it is dropped. Members of
+     * one table must share their src_mac. set replaces the whole entry; del
+     * removes it, and returns VPP_L2_PROTECTION_NO_SUCH_ENTRY if there is
+     * none. Both return -ENOTSUP when VPP lacks the API or the sonic-ext
+     * l2-protection feature is disabled. A call that fails otherwise, such
+     * as one whose reply timed out, may have been applied all the same.
      */
-#define VPP_L2_PROTECTION_MAX_MEMBERS 255
+#define VPP_L2_PROTECTION_MAX_MEMBERS 1024
 #define VPP_L2_PROTECTION_NO_SUCH_ENTRY (-6) /* VNET_API_ERROR_NO_SUCH_ENTRY */
     typedef struct vpp_l2_protection_member_ {
         uint32_t tunnel_sw_if_index;
         uint8_t dst_mac[6];
+        uint32_t table_id;
+        uint8_t src_mac[6];
     } vpp_l2_protection_member_t;
 
     /* true when VPP's sonic_ext plugin has the L2 protection API */
     extern bool vpp_sonic_ext_l2_protection_supported(void);
     extern int vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
-                                               const uint8_t src_mac[6],
                                                const vpp_l2_protection_member_t *members,
                                                uint32_t n_members);
     extern int vpp_sonic_ext_l2_protection_del(uint32_t sw_if_index);

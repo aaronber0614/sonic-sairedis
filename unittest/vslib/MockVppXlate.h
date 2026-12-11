@@ -352,12 +352,27 @@ struct VppMock
      * when VPP applies a call whose reply times out. A del of an absent entry
      * returns -6 (NO_SUCH_ENTRY), as VPP does.
      */
+    struct L2ProtectionMember
+    {
+        uint32_t tunnel = 0;
+        // inner destination MAC
+        std::array<uint8_t, 6> dstMac = {};
+        // VPP IP table of the frames it carries
+        uint32_t table = 0;
+        // inner source MAC
+        std::array<uint8_t, 6> srcMac = {};
+
+        bool operator==(const L2ProtectionMember& other) const
+        {
+            return tunnel == other.tunnel && dstMac == other.dstMac &&
+                table == other.table && srcMac == other.srcMac;
+        }
+    };
     struct L2Protection
     {
         bool active = false;
-        std::array<uint8_t, 6> srcMac = {};
-        // (tunnel sw_if_index, inner destination MAC), in the order pushed
-        std::vector<std::pair<uint32_t, std::array<uint8_t, 6>>> members;
+        // in the order pushed
+        std::vector<L2ProtectionMember> members;
     };
     bool l2ProtSupported = true;
     int l2ProtSetResult = 0;

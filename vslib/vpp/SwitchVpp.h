@@ -2435,12 +2435,15 @@ namespace saivs
                     _In_ const std::string& serializedObjectId,
                     _In_ const sai_attribute_t* attr);
 
-            // VRF of the bridge port's traffic: its VLANs' router interface,
-            // else the default virtual router. several says whether its
-            // VLANs are routed in more than one VRF; the lowest is returned.
-            sai_object_id_t bridgePortProtectionVrf(
+            /*
+             * The VRFs of the bridge port's traffic, each needing members of
+             * its own: the virtual router of each of its VLANs' router
+             * interfaces, and the default one for a VLAN with none or a port
+             * in no VLAN. Fails if the default virtual router can't be got.
+             */
+            sai_status_t bridgePortProtectionVrfs(
                     _In_ sai_object_id_t bridgePortId,
-                    _Out_ bool& several);
+                    _Out_ std::set<sai_object_id_t>& vrs);
 
             // Whether VPP has the sonic-ext l2-protection API with the feature
             // on; fails if the feature query does
@@ -2487,6 +2490,29 @@ namespace saivs
             void retryBridgePortProtectionCleanup(
                     _In_ bool releases = true);
 
+            // A member as pushed: the frames of one VRF go over its tunnel
+            struct BridgePortProtectionMember
+            {
+                uint32_t tunnel_sw_if_index = 0;
+
+                // the peer's router MAC
+                std::array<uint8_t, 6> dst_mac = {};
+
+                // the VPP IP table of the member's VRF
+                uint32_t table_id = 0;
+
+                // the VRF's router MAC
+                std::array<uint8_t, 6> src_mac = {};
+
+                bool operator==(const BridgePortProtectionMember& other) const
+                {
+                    return tunnel_sw_if_index == other.tunnel_sw_if_index &&
+                        dst_mac == other.dst_mac &&
+                        table_id == other.table_id &&
+                        src_mac == other.src_mac;
+                }
+            };
+
             struct BridgePortProtection
             {
                 sai_object_id_t nhg_oid = SAI_NULL_OBJECT_ID;
@@ -2495,17 +2521,11 @@ namespace saivs
 
                 bool active = false;
 
-                std::array<uint8_t, 6> src_mac = {};
-
-                // tunnel sw_if_index and inner destination MAC, as pushed
-                std::vector<std::pair<uint32_t, std::array<uint8_t, 6>>> members;
+                // per VRF, each in member creation order
+                std::vector<BridgePortProtectionMember> members;
 
                 // tunnel references taken for the members
                 std::vector<std::pair<sai_object_id_t, TunnelManager::L2TunnelKey>> held;
-
-                // VRF whose L3VNI the members carry; null when VPP may hold
-                // members of another VRF as well
-                sai_object_id_t vr = SAI_NULL_OBJECT_ID;
 
                 // false once a VPP call failed: VPP may have applied it without
                 // replying, so the next sync pushes even an unchanged entry.
@@ -2524,24 +2544,6 @@ namespace saivs
             void bridgePortProtectionDeleted(
                     _In_ uint32_t sw_if_index,
                     _In_ int rc);
-
-            /*
-             * Before the bridge port joins vlanId: VPP's node covers the new
-             * member as it joins, ahead of the sync after it, so when the VLAN
-             * is in another VRF than the members VPP may hold carry (an SVI's,
-             * else the default one), push the entry without them. An entry in
-             * step and inactive needs none: VPP sends frames as usual through
-             * it, and an activation is a sync, which takes the new VLAN into
-             * account. If VPP refuses, the members stay listed and the entry
-             * out of step, and this fails with INSUFFICIENT_RESOURCES, the
-             * status orchagent retries a create on: the member must not join
-             * now, but the next try strips again. tried tells whether a push
-             * was tried, so a caller that doesn't go on syncs again.
-             */
-            sai_status_t stripBridgePortProtectionForVlan(
-                    _In_ sai_object_id_t bridgePortId,
-                    _In_ sai_object_id_t vlanId,
-                    _Out_ bool& tried);
 
             std::map<sai_object_id_t, BridgePortProtection> m_bp_protection;
 

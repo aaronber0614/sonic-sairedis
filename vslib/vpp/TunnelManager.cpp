@@ -1707,6 +1707,7 @@ TunnelManager::acquire_protection_vxlan_tunnel(
     out.key = key;
     out.sw_if_index = shared_it->second.tunnel_data.sw_if_index;
     out.dst_mac = dst_mac;
+    out.table_id = vrf->m_vrf_id;
     return SAI_STATUS_SUCCESS;
 }
 

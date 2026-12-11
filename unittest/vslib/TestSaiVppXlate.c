@@ -13,8 +13,7 @@ static unsigned int protection_requests;
 static uint32_t sent_context;
 static uint32_t sent_sw_if_index;
 static uint8_t sent_active;
-static uint8_t sent_src_mac[6];
-static uint8_t sent_n_members;
+static uint16_t sent_n_members;
 static vpp_l2_protection_member_t sent_members[2];
 /* the context of an earlier request, whose late reply comes first */
 static uint32_t late_context = VPP_INVALID_CTX_INDEX;
@@ -157,11 +156,12 @@ int __wrap_vl_socket_client_read(int wait)
         sent_context = set->context;
         sent_sw_if_index = ntohl(set->sw_if_index);
         sent_active = set->active;
-        memcpy(sent_src_mac, set->src_mac, sizeof(sent_src_mac));
-        sent_n_members = set->n_members;
-        for (u8 i = 0; i < set->n_members && i < 2; i++) {
+        sent_n_members = ntohs(set->n_members);
+        for (u16 i = 0; i < sent_n_members && i < 2; i++) {
             sent_members[i].tunnel_sw_if_index = ntohl(set->members[i].tunnel_sw_if_index);
             memcpy(sent_members[i].dst_mac, set->members[i].dst_mac, sizeof(sent_members[i].dst_mac));
+            sent_members[i].table_id = ntohl(set->members[i].table_id);
+            memcpy(sent_members[i].src_mac, set->members[i].src_mac, sizeof(sent_members[i].src_mac));
         }
         reply.context = late_context;
         vl_api_sonic_ext_l2_protection_set_reply_t_handler(&reply);
@@ -404,27 +404,31 @@ static int test_protection_requests(void)
     if (finish_tagged_request(late_context, -99) != -99 || get_index_ptr(late_context))
         return 20;
 
-    const uint8_t src_mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    /* two VRFs' members, each with its table and router MAC */
     const vpp_l2_protection_member_t members[2] = {
-        { 7, { 0x02, 0x00, 0x00, 0x00, 0x00, 0x07 } },
-        { 9, { 0x02, 0x00, 0x00, 0x00, 0x00, 0x09 } },
+        { 7, { 0x02, 0x00, 0x00, 0x00, 0x00, 0x07 }, 0x01020304, { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 } },
+        { 9, { 0x02, 0x00, 0x00, 0x00, 0x00, 0x09 }, 0, { 0x02, 0x11, 0x22, 0x33, 0x44, 0x66 } },
     };
 
     reply_status = 0;
-    if (vpp_sonic_ext_l2_protection_set(16, true, src_mac, members, 2) != 0 ||
+    if (vpp_sonic_ext_l2_protection_set(16, true, members, 2) != 0 ||
         protection_requests != 1)
         return 21;
     if (sent_context == VPP_INVALID_CTX_INDEX || sent_context == late_context ||
         get_index_ptr(sent_context) || sent_sw_if_index != 16 || !sent_active ||
-        memcmp(sent_src_mac, src_mac, sizeof(src_mac)) || sent_n_members != 2 ||
+        sent_n_members != 2 ||
         sent_members[0].tunnel_sw_if_index != 7 ||
         memcmp(sent_members[0].dst_mac, members[0].dst_mac, sizeof(members[0].dst_mac)) ||
+        sent_members[0].table_id != 0x01020304 ||
+        memcmp(sent_members[0].src_mac, members[0].src_mac, sizeof(members[0].src_mac)) ||
         sent_members[1].tunnel_sw_if_index != 9 ||
-        memcmp(sent_members[1].dst_mac, members[1].dst_mac, sizeof(members[1].dst_mac)))
+        memcmp(sent_members[1].dst_mac, members[1].dst_mac, sizeof(members[1].dst_mac)) ||
+        sent_members[1].table_id != 0 ||
+        memcmp(sent_members[1].src_mac, members[1].src_mac, sizeof(members[1].src_mac)))
         return 22;
 
     reply_status = -7;
-    if (vpp_sonic_ext_l2_protection_set(16, false, src_mac, NULL, 0) != -7 ||
+    if (vpp_sonic_ext_l2_protection_set(16, false, NULL, 0) != -7 ||
         protection_requests != 2 || sent_context == VPP_INVALID_CTX_INDEX ||
         get_index_ptr(sent_context) || sent_active || sent_n_members)
         return 23;
@@ -441,16 +445,15 @@ static int test_protection_requests(void)
         return 25;
 
     /* refused before anything is sent */
-    if (vpp_sonic_ext_l2_protection_set(16, true, NULL, NULL, 0) != -EINVAL ||
-        vpp_sonic_ext_l2_protection_set(16, true, src_mac, NULL, 1) != -EINVAL ||
-        vpp_sonic_ext_l2_protection_set(16, true, src_mac, members,
+    if (vpp_sonic_ext_l2_protection_set(16, true, NULL, 1) != -EINVAL ||
+        vpp_sonic_ext_l2_protection_set(16, true, members,
                                         VPP_L2_PROTECTION_MAX_MEMBERS + 1) != -EINVAL ||
         protection_requests != 4)
         return 26;
 
     /* a VPP whose node is off applied nothing, as one with no node */
     reply_status = VNET_API_ERROR_FEATURE_DISABLED;
-    if (vpp_sonic_ext_l2_protection_set(16, true, src_mac, members, 2) != -ENOTSUP ||
+    if (vpp_sonic_ext_l2_protection_set(16, true, members, 2) != -ENOTSUP ||
         vpp_sonic_ext_l2_protection_del(16) != -ENOTSUP || protection_requests != 6)
         return 27;
     reply_status = 0;
@@ -458,7 +461,7 @@ static int test_protection_requests(void)
     /* the late reply to an untagged request, read first, doesn't end the wait:
      * the set gets VPP's answer to it */
     foreign_reply = FOREIGN_REPLY_BEFORE;
-    if (vpp_sonic_ext_l2_protection_set(16, true, src_mac, members, 2) != 0 ||
+    if (vpp_sonic_ext_l2_protection_set(16, true, members, 2) != 0 ||
         protection_requests != 7 || get_index_ptr(sent_context))
         return 28;
     foreign_reply = FOREIGN_REPLY_NONE;

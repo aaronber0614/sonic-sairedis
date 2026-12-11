@@ -4661,7 +4661,6 @@ bool vpp_sonic_ext_l2_protection_supported(void)
 }
 
 int vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
-                                    const uint8_t src_mac[6],
                                     const vpp_l2_protection_member_t *members,
                                     uint32_t n_members)
 {
@@ -4673,7 +4672,7 @@ int vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
 
     if (!vpp_sonic_ext_l2_protection_supported())
         return -ENOTSUP;
-    if (!src_mac || (n_members && !members) || n_members > VPP_L2_PROTECTION_MAX_MEMBERS)
+    if ((n_members && !members) || n_members > VPP_L2_PROTECTION_MAX_MEMBERS)
         return -EINVAL;
 
     init_vpp_client();
@@ -4697,11 +4696,12 @@ int vpp_sonic_ext_l2_protection_set(uint32_t sw_if_index, bool active,
     mp->context = context;
     mp->sw_if_index = htonl(sw_if_index);
     mp->active = active;
-    memcpy(mp->src_mac, src_mac, sizeof(mp->src_mac));
-    mp->n_members = (u8) n_members;
+    mp->n_members = htons((u16) n_members);
     for (i = 0; i < n_members; i++) {
         mp->members[i].tunnel_sw_if_index = htonl(members[i].tunnel_sw_if_index);
         memcpy(mp->members[i].dst_mac, members[i].dst_mac, sizeof(mp->members[i].dst_mac));
+        mp->members[i].table_id = htonl(members[i].table_id);
+        memcpy(mp->members[i].src_mac, members[i].src_mac, sizeof(mp->members[i].src_mac));
     }
 
     S (mp);

@@ -1918,36 +1918,15 @@ sai_status_t SwitchVpp::create_dispatch(
         auto bp = sai_metadata_get_attr_by_id(SAI_VLAN_MEMBER_ATTR_BRIDGE_PORT_ID, attr_count, attr_list);
         auto vlan = sai_metadata_get_attr_by_id(SAI_VLAN_MEMBER_ATTR_VLAN_ID, attr_count, attr_list);
 
-        bool stripped = false;
-        sai_status_t created = SAI_STATUS_SUCCESS;
-
+        // VPP's node covers the new member as it joins, ahead of the sync
+        // after it; its frames take only the members of its VLAN's VRF, and
+        // are dropped on the protection path until that sync brings them
         if (bp != nullptr && vlan != nullptr)
         {
-            created = checkBridgePortProtectionLeftForVlan(bp->value.oid, vlan->value.oid);
+            CHECK_STATUS(checkBridgePortProtectionLeftForVlan(bp->value.oid, vlan->value.oid));
         }
 
-        if (created == SAI_STATUS_SUCCESS && bp != nullptr && vlan != nullptr &&
-                m_bp_protection.count(bp->value.oid))
-        {
-            created = stripBridgePortProtectionForVlan(bp->value.oid, vlan->value.oid, stripped);
-        }
-
-        if (created == SAI_STATUS_SUCCESS)
-        {
-            created = createVlanMember(object_id, switch_id, attr_count, attr_list);
-        }
-
-        if (created != SAI_STATUS_SUCCESS)
-        {
-            // the members back, the port's VLANs being as they were
-            if (stripped && syncBridgePortProtection(bp->value.oid) != SAI_STATUS_SUCCESS)
-            {
-                SWSS_LOG_ERROR("bridge port %s: protection resync after a failed VLAN member create failed",
-                        sai_serialize_object_id(bp->value.oid).c_str());
-            }
-
-            return created;
-        }
+        CHECK_STATUS(createVlanMember(object_id, switch_id, attr_count, attr_list));
 
         // joining a bridge domain turns VPP's L2 output features off on the
         // interface; the forced push turns protection back on
