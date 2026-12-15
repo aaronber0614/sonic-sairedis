@@ -687,7 +687,7 @@ namespace
     {
         SWSS_LOG_ENTER();
 
-        sai_attribute_t other;
+        sai_attribute_t other{};
 
         if (attr.id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE)
         {
